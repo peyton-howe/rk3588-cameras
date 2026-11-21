@@ -51,6 +51,12 @@ union rkisp2_params_block {
 	const struct rkisp2_params_hist_lite *hist_lite;
 	const struct rkisp2_params_hist_big *hist_big;
 	const struct rkisp2_params_awb_meas *awb_meas;
+	const struct rkisp2_params_debayer *debayer;
+	const struct rkisp2_params_sdg *sdg;
+	const struct rkisp2_params_cproc *cproc;
+	const struct rkisp2_params_ie *ie;
+	const struct rkisp2_params_cgc *cgc;
+	const struct rkisp2_params_gain *gain;
 	const __u8 *data;
 };
 
@@ -76,6 +82,18 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 				   union rkisp2_params_block block);
 static void rkisp2_params_awb_meas(struct rkisp2_params *params,
 				   union rkisp2_params_block block);
+static void rkisp2_params_debayer(struct rkisp2_params *params,
+				  union rkisp2_params_block block);
+static void rkisp2_params_sdg(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
+static void rkisp2_params_cproc(struct rkisp2_params *params,
+				union rkisp2_params_block block);
+static void rkisp2_params_ie(struct rkisp2_params *params,
+			     union rkisp2_params_block block);
+static void rkisp2_params_cgc(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
+static void rkisp2_params_gain(struct rkisp2_params *params,
+			       union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -106,6 +124,12 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(HIST_BIG1, hist_big, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(HIST_BIG2, hist_big, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(AWB_MEAS, awb_meas, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DEBAYER, debayer, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(SDG, sdg, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CPROC, cproc, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(IE, ie, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CGC, cgc, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GAIN, gain, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -123,6 +147,12 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(HIST_BIG1, hist_big),
 	RKISP2_PARAMS_BLOCK_INFO(HIST_BIG2, hist_big),
 	RKISP2_PARAMS_BLOCK_INFO(AWB_MEAS, awb_meas),
+	RKISP2_PARAMS_BLOCK_INFO(DEBAYER, debayer),
+	RKISP2_PARAMS_BLOCK_INFO(SDG, sdg),
+	RKISP2_PARAMS_BLOCK_INFO(CPROC, cproc),
+	RKISP2_PARAMS_BLOCK_INFO(IE, ie),
+	RKISP2_PARAMS_BLOCK_INFO(CGC, cgc),
+	RKISP2_PARAMS_BLOCK_INFO(GAIN, gain),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -877,6 +907,268 @@ static void rkisp2_params_awb_meas(struct rkisp2_params *params,
 	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
 }
 
+static void rkisp2_params_debayer(struct rkisp2_params *params,
+				  union rkisp2_params_block block)
+{
+	const struct rkisp2_params_debayer *arg = block.debayer;
+	u32 value;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_DEBAYER_CONTROL,
+					ISP_DEBAYER_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	value = rkisp2_read(params->rkisp2, ISP3X_DEBAYER_CONTROL);
+	value &= ISP_DEBAYER_EN;
+	value |= (arg->filter_c_en & 0x01) << 8 |
+		 (arg->filter_g_en & 0x01) << 4;
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_CONTROL, value);
+	rkisp2_param_set_bits(params, ISP3X_DEBAYER_CONTROL, ISP_DEBAYER_EN);
+
+	value = (arg->thed1 & 0x0f) << 12 |
+		(arg->thed0 & 0x0f) << 8 |
+		(arg->dist_scale & 0x0f) << 4 |
+		(arg->max_ratio & 0x07) << 1 |
+		(arg->clip_en & 0x01);
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_G_INTERP, value);
+
+	value = (arg->filter1_coe[4] & 0x0f) << 16 |
+		(arg->filter1_coe[3] & 0x0f) << 12 |
+		(arg->filter1_coe[2] & 0x0f) << 8 |
+		(arg->filter1_coe[1] & 0x0f) << 4 |
+		(arg->filter1_coe[0] & 0x0f);
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_G_INTERP_FILTER1, value);
+
+	value = (arg->filter2_coe[4] & 0x0f) << 16 |
+		(arg->filter2_coe[3] & 0x0f) << 12 |
+		(arg->filter2_coe[2] & 0x0f) << 8 |
+		(arg->filter2_coe[1] & 0x0f) << 4 |
+		(arg->filter2_coe[0] & 0x0f);
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_G_INTERP_FILTER2, value);
+
+	value = (arg->hf_offset & 0xffff) << 16 |
+		(arg->gain_offset & 0x0f) << 8 |
+		(arg->offset & 0x1f);
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_OFFSET, value);
+
+	value = (arg->shift_num & 0x03) << 16 |
+		(arg->order_max & 0x1f) << 8 |
+		(arg->order_min & 0x1f);
+	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_C_FILTER, value);
+}
+
+static void rkisp2_params_sdg(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_sdg *arg = block.sdg;
+	unsigned int i;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_ISP_CTRL0,
+					RKISP2_CIF_ISP_CTRL_ISP_GAMMA_IN_ENA);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_DX_LO, arg->gamma_dx0);
+	rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_DX_HI, arg->gamma_dx1);
+
+	for (i = 0; i < RKISP2_ISP_DEGAMMA_CURVE_SIZE; i++) {
+		rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_R_Y_0 + i * 4,
+			     arg->curve_r[i]);
+		rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_G_Y_0 + i * 4,
+			     arg->curve_g[i]);
+		rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_B_Y_0 + i * 4,
+			     arg->curve_b[i]);
+	}
+
+	rkisp2_param_set_bits(params, ISP3X_ISP_CTRL0,
+			      RKISP2_CIF_ISP_CTRL_ISP_GAMMA_IN_ENA);
+}
+
+static void rkisp2_params_cproc(struct rkisp2_params *params,
+				union rkisp2_params_block block)
+{
+	const struct rkisp2_params_cproc *arg = block.cproc;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_CPROC_CTRL,
+					RKISP2_CIF_C_PROC_CTR_ENABLE);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(params->rkisp2, ISP3X_CPROC_CONTRAST, arg->contrast);
+	rkisp2_write(params->rkisp2, ISP3X_CPROC_HUE, arg->hue);
+	rkisp2_write(params->rkisp2, ISP3X_CPROC_SATURATION, arg->saturation);
+	rkisp2_write(params->rkisp2, ISP3X_CPROC_BRIGHTNESS, arg->brightness);
+
+	if (params->quantization != V4L2_QUANTIZATION_FULL_RANGE) {
+		rkisp2_param_clear_bits(params, ISP3X_CPROC_CTRL,
+					RKISP2_CIF_C_PROC_YOUT_FULL |
+					RKISP2_CIF_C_PROC_COUT_FULL);
+	} else {
+		rkisp2_param_set_bits(params, ISP3X_CPROC_CTRL,
+				      RKISP2_CIF_C_PROC_YOUT_FULL |
+				      RKISP2_CIF_C_PROC_YIN_FULL |
+				      RKISP2_CIF_C_PROC_COUT_FULL);
+	}
+
+	rkisp2_param_set_bits(params, ISP3X_CPROC_CTRL,
+			      RKISP2_CIF_C_PROC_CTR_ENABLE);
+}
+
+static void rkisp2_params_ie(struct rkisp2_params *params,
+			     union rkisp2_params_block block)
+{
+	const struct rkisp2_params_ie *arg = block.ie;
+	u32 eff_ctrl;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_IMG_EFF_CTRL,
+					RKISP2_CIF_IMG_EFF_CTRL_ENABLE);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	eff_ctrl = rkisp2_read(params->rkisp2, ISP3X_IMG_EFF_CTRL);
+	eff_ctrl &= ~RKISP2_CIF_IMG_EFF_CTRL_MODE_MASK;
+
+	if (params->quantization == V4L2_QUANTIZATION_FULL_RANGE)
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_YCBCR_FULL;
+
+	switch (arg->effect) {
+	case V4L2_COLORFX_SEPIA:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_SEPIA;
+		break;
+	case V4L2_COLORFX_SET_CBCR:
+		rkisp2_write(params->rkisp2, ISP3X_IMG_EFF_TINT, arg->eff_tint);
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_SEPIA;
+		break;
+	case V4L2_COLORFX_AQUA:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_COLOR_SEL;
+		rkisp2_write(params->rkisp2, ISP3X_IMG_EFF_COLOR_SEL,
+			     arg->color_sel);
+		break;
+	case V4L2_COLORFX_EMBOSS:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_EMBOSS;
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_1,
+			     arg->eff_mat[0]);
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_2,
+			     arg->eff_mat[1]);
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_3,
+			     arg->eff_mat[2]);
+		break;
+	case V4L2_COLORFX_SKETCH:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_SKETCH;
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_3,
+			     arg->eff_mat[2]);
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_4,
+			     arg->eff_mat[3]);
+		rkisp2_write(params->rkisp2, RKISP2_CIF_IMG_EFF_MAT_5,
+			     arg->eff_mat[4]);
+		break;
+	case V4L2_COLORFX_BW:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_BLACKWHITE;
+		break;
+	case V4L2_COLORFX_NEGATIVE:
+		eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_MODE_NEGATIVE;
+		break;
+	default:
+		break;
+	}
+
+	eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_ENABLE |
+		    RKISP2_CIF_IMG_EFF_CTRL_CFG_UPD;
+	rkisp2_write(params->rkisp2, ISP3X_IMG_EFF_CTRL, eff_ctrl);
+}
+
+static void rkisp2_params_cgc(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_cgc *arg = block.cgc;
+	u32 val, cproc_ctrl, eff_ctrl;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		params->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		rkisp2_param_clear_bits(params, ISP3X_ISP_CTRL0,
+					ISP3X_SW_CGC_YUV_LIMIT |
+					ISP3X_SW_CGC_RATIO_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	params->quantization = arg->yuv_limit ? V4L2_QUANTIZATION_LIM_RANGE :
+						V4L2_QUANTIZATION_FULL_RANGE;
+
+	val = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL0);
+	val &= ~(ISP3X_SW_CGC_YUV_LIMIT | ISP3X_SW_CGC_RATIO_EN);
+	if (arg->ratio_en)
+		val |= ISP3X_SW_CGC_RATIO_EN;
+	rkisp2_write(params->rkisp2, ISP3X_ISP_CTRL0, val);
+
+	/*
+	 * Vendor ISP30 writes the CPROC range here and leaves the enable
+	 * bit to the CPROC block. Do not force the block on.
+	 */
+	cproc_ctrl = rkisp2_read(params->rkisp2, ISP3X_CPROC_CTRL);
+	cproc_ctrl &= RKISP2_CIF_C_PROC_CTR_ENABLE;
+	if (arg->yuv_limit)
+		cproc_ctrl |= RKISP2_CIF_C_PROC_YIN_FULL;
+	else
+		cproc_ctrl |= RKISP2_CIF_C_PROC_YOUT_FULL |
+			      RKISP2_CIF_C_PROC_YIN_FULL |
+			      RKISP2_CIF_C_PROC_COUT_FULL;
+	rkisp2_write(params->rkisp2, ISP3X_CPROC_CTRL, cproc_ctrl);
+
+	eff_ctrl = rkisp2_read(params->rkisp2, ISP3X_IMG_EFF_CTRL);
+	if (eff_ctrl & RKISP2_CIF_IMG_EFF_CTRL_ENABLE) {
+		if (arg->yuv_limit)
+			eff_ctrl &= ~RKISP2_CIF_IMG_EFF_CTRL_YCBCR_FULL;
+		else
+			eff_ctrl |= RKISP2_CIF_IMG_EFF_CTRL_YCBCR_FULL;
+		rkisp2_write(params->rkisp2, ISP3X_IMG_EFF_CTRL, eff_ctrl);
+	}
+}
+
+static void rkisp2_params_gain(struct rkisp2_params *params,
+			       union rkisp2_params_block block)
+{
+	const struct rkisp2_params_gain *arg = block.gain;
+	u32 ctrl;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, 0);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(params->rkisp2, ISP3X_GAIN_G0, arg->g0 & 0x3ffff);
+	rkisp2_write(params->rkisp2, ISP3X_GAIN_G1_G2,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->g1, arg->g2));
+
+	ctrl = arg->consumers & (RKISP2_GAIN_HDRMGE | RKISP2_GAIN_BAY3D |
+				 RKISP2_GAIN_LSC | RKISP2_GAIN_DRC |
+				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT);
+	if (ctrl)
+		ctrl |= BIT(0);
+	rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, ctrl);
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -1196,6 +1488,7 @@ int rkisp2_params_register(struct rkisp2_device *rkisp2)
 	int ret;
 
 	params->rkisp2 = rkisp2;
+	params->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 	mutex_init(&node->vlock);
 	INIT_LIST_HEAD(&params->params);
 	spin_lock_init(&params->buf_lock);

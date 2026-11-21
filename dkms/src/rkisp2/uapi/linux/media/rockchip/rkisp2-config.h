@@ -203,6 +203,12 @@ struct rkisp2_stats_awb {
  * @RKISP2_PARAMS_BLOCK_HIST_BIG1: Histogram measurement config (first big block)
  * @RKISP2_PARAMS_BLOCK_HIST_BIG2: Histogram measurement config (second big block)
  * @RKISP2_PARAMS_BLOCK_AWB_MEAS: AWB measurements config
+ * @RKISP2_PARAMS_BLOCK_DEBAYER: Debayer filter coefficients
+ * @RKISP2_PARAMS_BLOCK_SDG: Sensor degamma (gamma in)
+ * @RKISP2_PARAMS_BLOCK_CPROC: Contrast, brightness, saturation, hue
+ * @RKISP2_PARAMS_BLOCK_IE: Image effects
+ * @RKISP2_PARAMS_BLOCK_CGC: Color gamut compression
+ * @RKISP2_PARAMS_BLOCK_GAIN: ISP gain, shared by later modules
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -218,6 +224,12 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_HIST_BIG1,
 	RKISP2_PARAMS_BLOCK_HIST_BIG2,
 	RKISP2_PARAMS_BLOCK_AWB_MEAS,
+	RKISP2_PARAMS_BLOCK_DEBAYER,
+	RKISP2_PARAMS_BLOCK_SDG,
+	RKISP2_PARAMS_BLOCK_CPROC,
+	RKISP2_PARAMS_BLOCK_IE,
+	RKISP2_PARAMS_BLOCK_CGC,
+	RKISP2_PARAMS_BLOCK_GAIN,
 };
 
 /**
@@ -632,6 +644,165 @@ struct rkisp2_params_awb_meas {
 	__u8 reserved[7];
 } __attribute__((aligned(8)));
 
+#define RKISP2_ISP_DEGAMMA_CURVE_SIZE	17
+
+/**
+ * struct rkisp2_params_debayer - Debayer configuration
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_DEBAYER`.
+ * The enable bit is left set when this block is absent, so a stream that
+ * does not send it keeps the filter the ISP turned on at start.
+ *
+ * @header: The RkISP2 parameters block header
+ * @filter1_coe: Green interpolation filter 1. Index 0 is coefficient 1.
+ * @filter2_coe: Green interpolation filter 2. Index 0 is coefficient 1.
+ */
+struct rkisp2_params_debayer {
+	struct v4l2_isp_params_block_header header;
+	__u8 filter_c_en;
+	__u8 filter_g_en;
+	__u8 thed0;
+	__u8 thed1;
+	__u8 dist_scale;
+	__u8 max_ratio;
+	__u8 clip_en;
+	__u8 gain_offset;
+	__u8 filter1_coe[5];
+	__u8 filter2_coe[5];
+	__u8 offset;
+	__u8 shift_num;
+	__u8 order_min;
+	__u8 order_max;
+	__u16 hf_offset;
+	__u8 reserved[2];
+} __attribute__((aligned(8)));
+
+/**
+ * struct rkisp2_params_sdg - Sensor degamma configuration
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_SDG`.
+ *
+ * @header: The RkISP2 parameters block header
+ * @gamma_dx0: Sample spacing, low segment
+ * @gamma_dx1: Sample spacing, high segment
+ * @curve_r: Red curve, 17 samples
+ * @curve_g: Green curve, 17 samples
+ * @curve_b: Blue curve, 17 samples
+ */
+struct rkisp2_params_sdg {
+	struct v4l2_isp_params_block_header header;
+	__u32 gamma_dx0;
+	__u32 gamma_dx1;
+	__u32 curve_r[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+	__u32 curve_g[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+	__u32 curve_b[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+} __attribute__((aligned(8)));
+
+/**
+ * struct rkisp2_params_cproc - Contrast processing
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_CPROC`.
+ * Full-range versus limited-range output follows the last CGC block.
+ *
+ * @header: The RkISP2 parameters block header
+ */
+struct rkisp2_params_cproc {
+	struct v4l2_isp_params_block_header header;
+	__u8 contrast;
+	__u8 brightness;
+	__u8 saturation;
+	__u8 hue;
+	__u8 reserved[4];
+} __attribute__((aligned(8)));
+
+/* effect values match V4L2_COLORFX_*. */
+#define RKISP2_IE_EFFECT_NONE		0
+#define RKISP2_IE_EFFECT_BW		1
+#define RKISP2_IE_EFFECT_SEPIA		2
+#define RKISP2_IE_EFFECT_NEGATIVE	3
+#define RKISP2_IE_EFFECT_EMBOSS		4
+#define RKISP2_IE_EFFECT_SKETCH		5
+#define RKISP2_IE_EFFECT_SKY_BLUE	6
+#define RKISP2_IE_EFFECT_GRASS_GREEN	7
+#define RKISP2_IE_EFFECT_SKIN_WHITEN	8
+#define RKISP2_IE_EFFECT_VIVID		9
+#define RKISP2_IE_EFFECT_AQUA		10
+#define RKISP2_IE_EFFECT_ART_FREEZE	11
+#define RKISP2_IE_EFFECT_SILHOUETTE	12
+#define RKISP2_IE_EFFECT_SOLARIZATION	13
+#define RKISP2_IE_EFFECT_ANTIQUE	14
+#define RKISP2_IE_EFFECT_SET_CBCR	15
+
+/**
+ * struct rkisp2_params_ie - Image effect configuration
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_IE`.
+ *
+ * @header: The RkISP2 parameters block header
+ * @effect: One of RKISP2_IE_EFFECT_*
+ * @color_sel: Color-select mask for the aqua effect
+ * @eff_tint: Tint for the set-cbcr effect
+ * @eff_mat: Effect matrices. Emboss uses 0..2, sketch uses 2..4
+ */
+struct rkisp2_params_ie {
+	struct v4l2_isp_params_block_header header;
+	__u32 effect;
+	__u32 color_sel;
+	__u32 eff_tint;
+	__u32 eff_mat[5];
+	__u32 reserved;
+} __attribute__((aligned(8)));
+
+/**
+ * struct rkisp2_params_cgc - Color gamut compression
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_CGC`.
+ * yuv_limit selects limited-range YUV and is what CPROC and image
+ * effects consult afterwards. Send this block before those two.
+ *
+ * @header: The RkISP2 parameters block header
+ * @yuv_limit: Non-zero for limited-range YUV
+ * @ratio_en: Enable the CGC ratio bit
+ */
+struct rkisp2_params_cgc {
+	struct v4l2_isp_params_block_header header;
+	__u8 yuv_limit;
+	__u8 ratio_en;
+	__u8 reserved[6];
+} __attribute__((aligned(8)));
+
+/*
+ * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
+ * driver when any of these is set.
+ */
+#define RKISP2_GAIN_HDRMGE	(1U << 1)
+#define RKISP2_GAIN_BAY3D	(1U << 4)
+#define RKISP2_GAIN_LSC		(1U << 8)
+#define RKISP2_GAIN_DRC		(1U << 12)
+#define RKISP2_GAIN_DHAZ	(1U << 16)
+#define RKISP2_GAIN_3DLUT	(1U << 20)
+
+/**
+ * struct rkisp2_params_gain - ISP gain configuration
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_GAIN`.
+ * The gain block feeds LSC, Bayer 3DNR, DRC, dehaze, 3D LUT, and HDR
+ * merge. Hardware ignores the gain unless @consumers names one of them.
+ *
+ * @header: The RkISP2 parameters block header
+ * @g0: Gain 0, 18 bits
+ * @g1: Gain 1
+ * @g2: Gain 2
+ * @consumers: OR of RKISP2_GAIN_*
+ */
+struct rkisp2_params_gain {
+	struct v4l2_isp_params_block_header header;
+	__u32 g0;
+	__u16 g1;
+	__u16 g2;
+	__u32 consumers;
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -643,6 +814,12 @@ struct rkisp2_params_awb_meas {
 	sizeof(struct rkisp2_params_ae_lite)			+\
 	sizeof(struct rkisp2_params_hist_lite)			+\
 	sizeof(struct rkisp2_params_hist_big) * 3		+\
-	sizeof(struct rkisp2_params_awb_meas))
+	sizeof(struct rkisp2_params_awb_meas)			+\
+	sizeof(struct rkisp2_params_debayer)			+\
+	sizeof(struct rkisp2_params_sdg)			+\
+	sizeof(struct rkisp2_params_cproc)			+\
+	sizeof(struct rkisp2_params_ie)				+\
+	sizeof(struct rkisp2_params_cgc)			+\
+	sizeof(struct rkisp2_params_gain))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

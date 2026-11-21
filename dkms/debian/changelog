@@ -1,5 +1,7 @@
 rk3588-camera-dkms (0.1.0-1) UNRELEASED; urgency=medium
 
   * Initial release.
+  * rkisp2: add ISP30 debayer, sensor degamma, CPROC, image effects, CGC,
+    and gain parameter blocks. Existing block numbers are unchanged.
 
  -- Peyton Howe <peyton@localhost>  Sun, 18 Oct 2026 12:00:00 +0000
