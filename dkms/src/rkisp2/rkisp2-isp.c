@@ -525,8 +525,28 @@ static void rkisp2_isp_set_src_fmt(struct rkisp2_isp *isp,
 
 	if (set_csc && src_info->pixel_enc == V4L2_PIXEL_ENC_YUV) {
 		if (sink_info->pixel_enc == V4L2_PIXEL_ENC_BAYER) {
-			if (format->colorspace != V4L2_COLORSPACE_DEFAULT)
+			/*
+			 * When a colorspace is given, start from its standard
+			 * V4L2 defaults for the other fields, then let any
+			 * explicitly set field override them. Without this a
+			 * colorspace-only request (e.g. libcamera sYCC, sent as
+			 * JPEG) keeps the limited-range Bayer-to-YUV default
+			 * above. JPEG/sYCC thus becomes full range, while
+			 * Rec709 stays limited range.
+			 */
+			if (format->colorspace != V4L2_COLORSPACE_DEFAULT) {
 				src_fmt->colorspace = format->colorspace;
+				src_fmt->xfer_func =
+					V4L2_MAP_XFER_FUNC_DEFAULT(src_fmt->colorspace);
+				src_fmt->ycbcr_enc =
+					V4L2_MAP_YCBCR_ENC_DEFAULT(src_fmt->colorspace);
+				if (format->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT)
+					src_fmt->ycbcr_enc = format->ycbcr_enc;
+				src_fmt->quantization =
+					V4L2_MAP_QUANTIZATION_DEFAULT(false,
+								      src_fmt->colorspace,
+								      src_fmt->ycbcr_enc);
+			}
 			if (format->xfer_func != V4L2_XFER_FUNC_DEFAULT)
 				src_fmt->xfer_func = format->xfer_func;
 			if (format->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT)
