@@ -922,12 +922,21 @@ static void rkisp2_params_debayer(struct rkisp2_params *params,
 	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return;
 
+	/*
+	 * Only touch the fields this handler owns, and keep other unknown
+	 * bits. Bits 27:24 read 0xF in a vendor ISP30 stream (CONTROL =
+	 * 0x0F000111), but vendor only ever writes 0 there
+	 * (isp_debayer_config masks to ISP_DEBAYER_EN). Writing back the
+	 * value read from them read back as 0x7, so write them as 0 like
+	 * vendor does.
+	 */
 	value = rkisp2_read(params->rkisp2, ISP3X_DEBAYER_CONTROL);
-	value &= ISP_DEBAYER_EN;
+	value &= ~(GENMASK(27, 24) | SW_DEBAYER_FILTER_G_EN |
+		   SW_DEBAYER_FILTER_C_EN);
 	value |= (arg->filter_c_en & 0x01) << 8 |
 		 (arg->filter_g_en & 0x01) << 4;
+	value |= ISP_DEBAYER_EN;
 	rkisp2_write(params->rkisp2, ISP3X_DEBAYER_CONTROL, value);
-	rkisp2_param_set_bits(params, ISP3X_DEBAYER_CONTROL, ISP_DEBAYER_EN);
 
 	value = (arg->thed1 & 0x0f) << 12 |
 		(arg->thed0 & 0x0f) << 8 |
@@ -973,9 +982,11 @@ static void rkisp2_params_sdg(struct rkisp2_params *params,
 		return;
 	}
 
-	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
-		return;
-
+	/*
+	 * Always program the tables, but only turn degamma on when asked.
+	 * Vendor ISP30 loads the linear default tables with GAMMA_IN_ENA
+	 * clear, so a present block without ENABLE leaves the bit alone.
+	 */
 	rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_DX_LO, arg->gamma_dx0);
 	rkisp2_write(params->rkisp2, ISP3X_ISP_GAMMA_DX_HI, arg->gamma_dx1);
 
@@ -988,8 +999,9 @@ static void rkisp2_params_sdg(struct rkisp2_params *params,
 			     arg->curve_b[i]);
 	}
 
-	rkisp2_param_set_bits(params, ISP3X_ISP_CTRL0,
-			      RKISP2_CIF_ISP_CTRL_ISP_GAMMA_IN_ENA);
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE)
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL0,
+				      RKISP2_CIF_ISP_CTRL_ISP_GAMMA_IN_ENA);
 }
 
 static void rkisp2_params_cproc(struct rkisp2_params *params,
@@ -1117,6 +1129,8 @@ static void rkisp2_params_cgc(struct rkisp2_params *params,
 	val &= ~(ISP3X_SW_CGC_YUV_LIMIT | ISP3X_SW_CGC_RATIO_EN);
 	if (arg->ratio_en)
 		val |= ISP3X_SW_CGC_RATIO_EN;
+	if (arg->yuv_limit)
+		val |= ISP3X_SW_CGC_YUV_LIMIT;
 	rkisp2_write(params->rkisp2, ISP3X_ISP_CTRL0, val);
 
 	/*
@@ -1166,6 +1180,12 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT);
 	if (ctrl)
 		ctrl |= BIT(0);
+	/*
+	 * A vendor ISP30 stream reads GAIN_CTRL as 0x80000111: bit 31 is set
+	 * on top of EN|BAY3D|LSC. It is unknown whether bit 31 is a writeable
+	 * force-update or a read-only status (ISP3X_GAINSELF_UPD is bit 21),
+	 * so it is not written here.
+	 */
 	rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, ctrl);
 }
 
@@ -1238,6 +1258,12 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	/* Save configuration information that params requires */
 
 	params->raw_type = bayer_pat;
+	/*
+	 * Start from the negotiated source range (which rkisp2_config_isp()
+	 * also uses for the CSM full-range bits). A CGC block in this or a
+	 * later buffer can still override it for CPROC and IE.
+	 */
+	params->quantization = mp_src_frm->quantization;
 
 	rkisp2_resizer_pre_configure(rkisp2, sink_frm, mp_src_frm, sp_src_frm);
 

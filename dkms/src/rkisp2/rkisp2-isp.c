@@ -24,6 +24,9 @@
 
 #define RKISP2_ISP_DEV_NAME	RKISP2_DRIVER_NAME "_isp"
 
+/* ISP3X_DEBAYER_OFFSET: hf_offset[31:16]=1, gain_offset[11:8]=4, offset[4:0]=1 */
+#define RKISP2_DEBAYER_OFFSET_DEFAULT	0x00010401
+
 static u16 rkisp2_isp_get_active_sink_pad(struct rkisp2_isp *isp)
 {
 	struct media_entity *entity = &isp->sd.entity;
@@ -117,11 +120,36 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 		if (mp_src_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER) {
 			isp_ctrl = RKISP2_CIF_ISP_CTRL_ISP_MODE_RAW_PICT;
 		} else {
+			/*
+			 * Write exactly what vendor rkisp_config_isp() writes
+			 * (0x111). Bits 27:24 are not software-owned: vendor
+			 * never sets them, yet a vendor stream reads them as 0xF.
+			 * Writing 1s there read back as 0x7 mid-stream, so leave
+			 * them to the hardware.
+			 */
 			rkisp2_write(rkisp2, ISP_DEBAYER_CONTROL,
 				     SW_DEBAYER_EN | SW_DEBAYER_FILTER_G_EN |
 				     SW_DEBAYER_FILTER_C_EN);
+			/*
+			 * hf_offset resets to 0x80. rkaiq programs 1, which
+			 * gives OFFSET = 0x00010401 (hf_offset 1, gain_offset 4,
+			 * offset 1). A debayer params block applied later in
+			 * rkisp2_params_pre_configure() overrides this.
+			 */
+			rkisp2_write(rkisp2, ISP3X_DEBAYER_OFFSET,
+				     RKISP2_DEBAYER_OFFSET_DEFAULT);
 
 			isp_ctrl = RKISP2_CIF_ISP_CTRL_ISP_MODE_BAYER_ITU601;
+			/*
+			 * The CSM full-range bits select the output clipping
+			 * range (Y 0-255 vs 16-235, C 0-255 vs 16-240). Follow
+			 * the negotiated source pad quantization like mainline
+			 * rkisp1, instead of vendor's unconditional full range.
+			 */
+			if (mp_src_frm->quantization ==
+			    V4L2_QUANTIZATION_FULL_RANGE)
+				isp_ctrl |= RKISP2_CIF_ISP_CTRL_ISP_CSM_Y_FULL_ENA |
+					    RKISP2_CIF_ISP_CTRL_ISP_CSM_C_FULL_ENA;
 		}
 	} else if (sink_fmt->pixel_enc == V4L2_PIXEL_ENC_YUV) {
 		acq_mult = 2;
