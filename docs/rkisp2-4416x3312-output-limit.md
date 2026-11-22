@@ -73,10 +73,12 @@ Fix 1 is enough for 3840x2160. Only fix 2 gives processed 4608x2592.
 
 - That the ISP can take the 4608x2592 mode as input and scale it down on
   hardware. The kernel and vendor constants say it should; nobody has run it.
-- Throughput. A single ISP is quoted at about 16 MP at 30 fps (4672x3504).
-  4608x2592 at the 45 fps the sensor can deliver at 4-lane 750 MHz is
-  about 12 MP x 45, slightly above that, so processed full resolution may
-  be limited by the ISP rather than by the link.
+- Throughput (since measured, 2026-11-22, ROCK 5B+, single ISP, AE off,
+  FrameDurationLimits locked). Processed 4608x2592: last good 55 fps
+  (656.9 MP/s, 300/300 frames), first bad 56 fps (668.9 MP/s, stalled).
+  2304x1296 held 220 fps at the same 656.9 MP/s, so the limit is MP/s, not
+  per frame. Recommended cap 600 MP/s (~10% below first bad, ~50 fps at
+  4608x2592); libcamera's `kRkISP2MaxPixelRate` is 600e6.
 
 ## Reproducing
 
