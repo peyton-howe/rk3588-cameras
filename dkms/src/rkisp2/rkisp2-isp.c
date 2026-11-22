@@ -848,9 +848,28 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		status = readl(rkisp2->unite_base + RKISP2_CIF_ISP_MIS);
 		if (!status)
 			return left ? IRQ_HANDLED : IRQ_NONE;
+	} else {
+		status = rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS);
+		if (!status)
+			return IRQ_NONE;
+	}
+
+	/*
+	 * Ack immediately after the MIS read, before the optional unite poll
+	 * and before params/stats, so a later edge is latched for the next
+	 * interrupt rather than cleared unseen. The poll reads the left
+	 * core's RIS; acking this status (right/unite) does not affect it.
+	 * In unite mode the left core was already acked above if its RIS
+	 * was set; the poll path may ack a late left FRAME below.
+	 */
+	writel(status, rkisp2_irq_base(rkisp2) + RKISP2_CIF_ISP_ICR);
+
+	if (rkisp2->unite_base) {
+		u32 left;
+
 		if ((status & RKISP2_CIF_ISP_FRAME) &&
 		    !(rkisp2->unite_left_isp & RKISP2_CIF_ISP_FRAME)) {
-			/* The left core has to be done too. */
+			/* The left core has to be done too. Unchanged 1 ms poll. */
 			if (readl_poll_timeout_atomic(rkisp2->base_addr +
 						      RKISP2_CIF_ISP_RIS,
 						      left,
@@ -866,21 +885,8 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		}
 		if (status & RKISP2_CIF_ISP_FRAME)
 			rkisp2->unite_left_isp &= ~RKISP2_CIF_ISP_FRAME;
-	} else {
-		status = rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS);
-		if (!status)
-			return IRQ_NONE;
 	}
 
-	/* Vertical sync signal, starting generating new frame */
-	if (status & RKISP2_CIF_ISP_V_START) {
-		rkisp2->isp.frame_sequence++;
-		rkisp2_isp_queue_event_sof(&rkisp2->isp);
-		if (status & RKISP2_CIF_ISP_FRAME) {
-			WARN_ONCE(1, "irq delay is too long, buffers might not be in sync\n");
-			rkisp2->debug.irq_delay++;
-		}
-	}
 	if (status & RKISP2_CIF_ISP_PIC_SIZE_ERROR) {
 		/* Clear pic_size_error */
 		isp_err = rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR);
@@ -896,6 +902,7 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		rkisp2->debug.data_loss++;
 	}
 
+	/* Finish frame n before a V_START in the same status starts n + 1. */
 	if (status & RKISP2_CIF_ISP_FRAME) {
 		rkisp2->debug.complete_frames++;
 		rkisp2_params_isr(&rkisp2->params);
@@ -904,7 +911,18 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 			rkisp2_stats_isr_eof(&rkisp2->stats);
 	}
 
-	writel(status, rkisp2_irq_base(rkisp2) + RKISP2_CIF_ISP_ICR);
+	/* Vertical sync signal, starting generating new frame */
+	if (status & RKISP2_CIF_ISP_V_START) {
+		rkisp2->isp.frame_sequence++;
+		rkisp2_isp_queue_event_sof(&rkisp2->isp);
+		/* Count only: a WARN stack dump here ran ~37 ms with IRQs off. */
+		if (status & RKISP2_CIF_ISP_FRAME) {
+			rkisp2->debug.irq_delay++;
+			dev_dbg_ratelimited(rkisp2->dev,
+					    "frame end and start in one irq (0x%08x)\n",
+					    status);
+		}
+	}
 
 	return IRQ_HANDLED;
 }
