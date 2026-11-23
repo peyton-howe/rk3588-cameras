@@ -468,6 +468,7 @@ struct rkisp2_stats_dhaz {
  * @RKISP2_PARAMS_BLOCK_RAWAF: Auto focus measure (RAWAF)
  * @RKISP2_PARAMS_BLOCK_CAC: Chromatic aberration correction (PSF mesh DMA)
  * @RKISP2_PARAMS_BLOCK_LDCH: Horizontal lens distortion correction (mesh DMA)
+ * @RKISP2_PARAMS_BLOCK_BAY3D: Bayer 3D (temporal) noise reduction
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -505,6 +506,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_RAWAF,
 	RKISP2_PARAMS_BLOCK_CAC,
 	RKISP2_PARAMS_BLOCK_LDCH,
+	RKISP2_PARAMS_BLOCK_BAY3D,
 };
 
 /**
@@ -2425,6 +2427,92 @@ struct rkisp2_params_ldch {
 	__u32 mesh[RKISP2_LDCH_MESH_MAX];
 } __attribute__((aligned(8)));
 
+#define RKISP2_BAY3D_XY_NUM		16
+
+/**
+ * struct rkisp2_params_bay3d - Bayer 3D noise reduction (BAY3D)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_BAY3D`.
+ * Fields are those vendor isp_bay3d_config() writes (isp3x_bay3d_cfg).
+ * Vendor's sig2_x is not here: isp_bay3d_config() never writes it. Widths
+ * are rkaiq's clip ranges (rk_aiq_abayertnr_algo_bayertnr_v2.cpp); vendor
+ * writes 16-bit halves unmasked, so a wider value reaches the register.
+ *
+ * The module keeps the previous frame in DMA buffers the driver owns: an
+ * IIR and a current-frame buffer of ALIGN((w + w / 8) * h * 2, 16) bytes
+ * and a downscaled buffer of 2 * ALIGN(w * h / 64, 16), per core, with w
+ * and h the core's input size aligned to 16 (vendor
+ * rkisp_alloc_internal_buf()). Every buffer is both the read and the write
+ * base of its channel, with the MI auto-update bits set: the hardware
+ * reads the previous frame and writes the new one in place, so the driver
+ * swaps nothing at frame end (vendor isp_bay3d_enable() does the same).
+ *
+ * Dormant unless asked for: the buffers are allocated at stream start only
+ * when a params buffer queued before the stream starts holds an enabled
+ * BAY3D block; then that stream start fails with -ENOMEM if they cannot be
+ * allocated. They are freed when the stream stops. While a stream runs
+ * without them, QBUF fails (-EINVAL) for an enabled BAY3D block; one that
+ * slipped in while the stream started is ignored with a warning and the
+ * module stays off. A disable is always accepted.
+ *
+ * Enabling from the disabled state programs the buffer bases and sizes per
+ * core, sets ISP3X_RAW3D_FST_FRAME so the first frame does not read the
+ * IIR buffer (cleared at the next frame end), and enables the module;
+ * turning @bypass_en off on a running module also sets the first-frame
+ * bit (vendor). Disable clears the enable and RKISP2_GAIN_BAY3D in
+ * ISP3X_GAIN_CTRL. To reach the module through the gain path send GAIN
+ * with RKISP2_GAIN_BAY3D in its consumers.
+ *
+ * @header: The RkISP2 parameters block header
+ * @glbpk2: Global peak value, 28 bits
+ * @softwgt: Soft weight, 10 bits
+ * @hidif_th: High-frequency difference threshold, 16 bits
+ * @wgtlmt: Weight limit, 10 bits
+ * @wgtratio: Weight ratio, 10 bits
+ * @sig0_x: Noise curve 0 x, 16 bits each
+ * @sig0_y: Noise curve 0 y, 14 bits each
+ * @sig1_x: Noise curve 1 x, 16 bits each
+ * @sig1_y: Noise curve 1 y, 14 bits each
+ * @sig2_y: Noise curve 2 y, 10 bits each
+ * @bypass_en: Bypass the filter (module on), 1 bit
+ * @hibypass_en: High-frequency bypass, 1 bit
+ * @lobypass_en: Low-frequency bypass, 1 bit
+ * @himed_bypass_en: High-frequency median bypass, 1 bit
+ * @higaus_bypass_en: High-frequency Gauss bypass, 1 bit
+ * @hiabs_possel: High-frequency absolute position select, 1 bit
+ * @hichnsplit_en: High-frequency channel split, 1 bit
+ * @lomed_bypass_en: Low-frequency median bypass, 1 bit
+ * @logaus5_bypass_en: Low-frequency 5x5 Gauss bypass, 1 bit
+ * @logaus3_bypass_en: Low-frequency 3x3 Gauss bypass, 1 bit
+ * @glbpk_en: Global peak enable, 1 bit
+ * @loswitch_protect: Low-frequency switch protect, 1 bit
+ */
+struct rkisp2_params_bay3d {
+	struct v4l2_isp_params_block_header header;
+	__u32 glbpk2;
+	__u16 softwgt;
+	__u16 hidif_th;
+	__u16 wgtlmt;
+	__u16 wgtratio;
+	__u16 sig0_x[RKISP2_BAY3D_XY_NUM];
+	__u16 sig0_y[RKISP2_BAY3D_XY_NUM];
+	__u16 sig1_x[RKISP2_BAY3D_XY_NUM];
+	__u16 sig1_y[RKISP2_BAY3D_XY_NUM];
+	__u16 sig2_y[RKISP2_BAY3D_XY_NUM];
+	__u8 bypass_en;
+	__u8 hibypass_en;
+	__u8 lobypass_en;
+	__u8 himed_bypass_en;
+	__u8 higaus_bypass_en;
+	__u8 hiabs_possel;
+	__u8 hichnsplit_en;
+	__u8 lomed_bypass_en;
+	__u8 logaus5_bypass_en;
+	__u8 logaus3_bypass_en;
+	__u8 glbpk_en;
+	__u8 loswitch_protect;
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -2456,6 +2544,7 @@ struct rkisp2_params_ldch {
 	sizeof(struct rkisp2_params_ae_big) * 3		+\
 	sizeof(struct rkisp2_params_af)				+\
 	sizeof(struct rkisp2_params_cac)			+\
-	sizeof(struct rkisp2_params_ldch))
+	sizeof(struct rkisp2_params_ldch)			+\
+	sizeof(struct rkisp2_params_bay3d))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

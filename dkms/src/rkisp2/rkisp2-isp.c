@@ -100,6 +100,7 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 	const struct v4l2_mbus_framefmt *mp_src_frm;
 	const struct v4l2_mbus_framefmt *sp_src_frm;
 	const struct v4l2_mbus_framefmt *sink_frm;
+	int ret;
 
 	/* All the video sink formats and crops are kept equal */
 	sink_frm = v4l2_subdev_state_get_format(sd_state,
@@ -186,6 +187,16 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 
 	sp_src_frm = v4l2_subdev_state_get_format(sd_state,
 					       RKISP2_ISP_PAD_SOURCE_VIDEO_SELF);
+
+	/*
+	 * Bayer 3DNR buffers, only if a queued params buffer enables BAY3D.
+	 * The ISP has not started: no frame interrupt can apply params yet.
+	 */
+	ret = rkisp2_params_bay3d_start(&rkisp2->params, sink_frm,
+					sink_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER);
+	if (ret)
+		return ret;
+
 	rkisp2_params_pre_configure(&rkisp2->params, sink_fmt->bayer_pat,
 				    sink_frm, mp_src_frm, sp_src_frm);
 
@@ -682,6 +693,8 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 			v4l2_subdev_call(rkisp2->source, video, s_stream,
 					 false);
 		rkisp2_isp_stop(isp);
+		/* The ISP is stopped and quiet: its 3DNR memory can go. */
+		rkisp2_params_bay3d_stop(&rkisp2->params);
 		return 0;
 	}
 
@@ -711,20 +724,24 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 
 	ret = rkisp2_config_cif(isp, sd_state);
 	if (ret)
-		goto out_unlock;
+		goto out_free;
 
 	ret = rkisp2_isp_start(isp, sd_state, source_pad);
 	if (ret)
-		goto out_unlock;
+		goto out_stop;
 
 	if (rkisp2->source) {
 		ret = v4l2_subdev_call(rkisp2->source, video, s_stream, true);
-		if (ret) {
-			rkisp2_isp_stop(isp);
-			goto out_unlock;
-		}
+		if (ret)
+			goto out_stop;
 	}
+	goto out_unlock;
 
+out_stop:
+	rkisp2_isp_stop(isp);
+out_free:
+	/* Nothing is left of a stream that did not start: no 3DNR memory. */
+	rkisp2_params_bay3d_stop(&rkisp2->params);
 out_unlock:
 	v4l2_subdev_unlock_state(sd_state);
 	return ret;

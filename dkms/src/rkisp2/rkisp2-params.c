@@ -8,6 +8,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/build_bug.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/math.h>
 #include <linux/string.h>
@@ -72,6 +73,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_af *af;
 	const struct rkisp2_params_cac *cac;
 	const struct rkisp2_params_ldch *ldch;
+	const struct rkisp2_params_bay3d *bay3d;
 	const __u8 *data;
 };
 
@@ -137,6 +139,8 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_ldch(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
+static void rkisp2_params_bay3d(struct rkisp2_params *params,
+				union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -189,6 +193,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAF, af, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CAC, cac, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(LDCH, ldch, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAY3D, bay3d, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -228,6 +233,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(RAWAF, af),
 	RKISP2_PARAMS_BLOCK_INFO(CAC, cac),
 	RKISP2_PARAMS_BLOCK_INFO(LDCH, ldch),
+	RKISP2_PARAMS_BLOCK_INFO(BAY3D, bay3d),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -248,6 +254,7 @@ static_assert(sizeof(struct rkisp2_params_ae_big) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_af) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_cac) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ldch) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_bay3d) % 8 == 0);
 /* The 11 CAC strength registers follow each other. */
 static_assert(ISP3X_CAC_STRENGTH10 - ISP3X_CAC_STRENGTH0 == 10 * 4);
 /* One 32-bit DMA word per 3D LUT sample. */
@@ -288,8 +295,9 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * Gain consumers the gain handler passes through to ISP3X_GAIN_CTRL. A bit
  * joins this mask in the commit that adds (or wires) its module: LSC with
  * CNR (the first block whose result depends on the gain enable), then DRC,
- * dehaze and 3D LUT. Bayer 3DNR joins with its DMA buffers, HDR merge only
- * once two exposures reach the ISP. Until then the bit is ignored. Each
+ * dehaze and 3D LUT, then Bayer 3DNR with its DMA buffers (phase 4). HDR
+ * merge joins only once two exposures reach the ISP; until then its bit is
+ * ignored. Each
  * consumer's disable path clears its own bit, as vendor isp_*_enable() do.
  *
  * LDCH has no GAIN_CTRL bit. Vendor keeps gain and LDCH exclusive: gain
@@ -306,7 +314,26 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 #define RKISP2_LDCH_STS_STATUS		(ISP3X_LDCH_MAP_ERR | ISP3X_LDCH_FORCE_UPD)
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
-				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT)
+				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
+				 RKISP2_GAIN_BAY3D)
+
+/*
+ * Bayer 3DNR. BAY3D_CTRL bits 13:0 are the fields vendor writes (bit 13 is
+ * the online bandwidth save); anything above is left to the hardware. The
+ * MI_WR_CTRL2 bits vendor isp_bay3d_enable() sets so that each channel
+ * reads and writes its buffer in place every frame.
+ */
+#define RKISP2_BAY3D_CTRL_FIELDS	GENMASK(13, 0)
+#define RKISP2_BAY3D_BWSAVE		BIT(13)
+#define RKISP2_BAY3D_MI_UPD	(ISP3X_BAY3D_IIR_WR_AUTO_UPD | \
+				 ISP3X_BAY3D_CUR_WR_AUTO_UPD | \
+				 ISP3X_BAY3D_DS_WR_AUTO_UPD | \
+				 ISP3X_BAY3D_IIRSELF_UPD | \
+				 ISP3X_BAY3D_CURSELF_UPD | \
+				 ISP3X_BAY3D_DSSELF_UPD | \
+				 ISP3X_BAY3D_RDSELF_UPD)
+/* Settle time after the ISP stop before the 3DNR memory is freed. */
+#define RKISP2_BAY3D_SETTLE_MS		50
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -3293,6 +3320,124 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
 }
 
+/*
+ * Bayer 3DNR. Vendor isp_bay3d_config() sets ISP3X_RAW3D_FST_FRAME when a
+ * running module leaves bypass, keeps the BAY3D_CTRL enable, adds the
+ * fields (bit 13 for an online stream) and writes the coefficients;
+ * isp_bay3d_enable() then, from the disabled state, points every MI_BAY3D
+ * channel's read and write base at its buffer, enables the module, sets the
+ * MI auto/self update bits and ISP3X_RAW3D_FST_FRAME, or on disable clears
+ * the enable and the 3DNR bit of ISP3X_GAIN_CTRL. One CTRL write with the
+ * end state here; the bases are per core (rkisp2_write_core()).
+ *
+ * An enable without buffers (rkisp2_params_bay3d_start() found no enabled
+ * block before the stream started) is ignored: buf_prepare already rejects
+ * it once the stream runs, so only a buffer queued during stream start gets
+ * here.
+ */
+static void rkisp2_params_bay3d(struct rkisp2_params *params,
+				union rkisp2_params_block block)
+{
+	const struct rkisp2_params_bay3d *arg = block.bay3d;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	unsigned int core, i;
+	bool fst = false;
+	u32 ctrl, val;
+
+	ctrl = rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL);
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		if (ctrl & ISP3X_MODULE_EN) {
+			rkisp2_write(rkisp2, ISP3X_BAY3D_CTRL,
+				     ctrl & RKISP2_BAY3D_CTRL_FIELDS &
+				     ~ISP3X_MODULE_EN);
+			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
+						RKISP2_GAIN_BAY3D);
+		}
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	if (READ_ONCE(b3d->state) != RKISP2_BAY3D_ARMED) {
+		dev_warn_ratelimited(rkisp2->dev,
+				     "BAY3D enabled without 3DNR buffers, ignored\n");
+		return;
+	}
+
+	if ((ctrl & BIT(1)) && !arg->bypass_en)
+		fst = true;
+
+	val = (ctrl & ISP3X_MODULE_EN) | RKISP2_BAY3D_BWSAVE |
+	      (arg->loswitch_protect & 0x1) << 12 |
+	      (arg->glbpk_en & 0x1) << 11 |
+	      (arg->logaus3_bypass_en & 0x1) << 10 |
+	      (arg->logaus5_bypass_en & 0x1) << 9 |
+	      (arg->lomed_bypass_en & 0x1) << 8 |
+	      (arg->hichnsplit_en & 0x1) << 7 |
+	      (arg->hiabs_possel & 0x1) << 6 |
+	      (arg->higaus_bypass_en & 0x1) << 5 |
+	      (arg->himed_bypass_en & 0x1) << 4 |
+	      (arg->lobypass_en & 0x1) << 3 |
+	      (arg->hibypass_en & 0x1) << 2 |
+	      (arg->bypass_en & 0x1) << 1;
+
+	rkisp2_write(rkisp2, ISP3X_BAY3D_KALRATIO,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->softwgt, arg->hidif_th));
+	rkisp2_write(rkisp2, ISP3X_BAY3D_GLBPK2, arg->glbpk2);
+	rkisp2_write(rkisp2, ISP3X_BAY3D_WGTLMT,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->wgtlmt, arg->wgtratio));
+	for (i = 0; i < RKISP2_BAY3D_XY_NUM / 2; i++) {
+		rkisp2_write(rkisp2, ISP3X_BAY3D_SIG0_X0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sig0_x[2 * i],
+							arg->sig0_x[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_BAY3D_SIG1_X0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sig1_x[2 * i],
+							arg->sig1_x[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_BAY3D_SIG0_Y0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sig0_y[2 * i],
+							arg->sig0_y[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_BAY3D_SIG1_Y0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sig1_y[2 * i],
+							arg->sig1_y[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_BAY3D_SIG2_Y0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sig2_y[2 * i],
+							arg->sig2_y[2 * i + 1]));
+	}
+
+	if (!(ctrl & ISP3X_MODULE_EN)) {
+		rkisp2_write(rkisp2, ISP3X_MI_BAY3D_IIR_WR_SIZE, b3d->iir_size);
+		rkisp2_write(rkisp2, ISP3X_MI_BAY3D_CUR_WR_SIZE, b3d->iir_size);
+		rkisp2_write(rkisp2, ISP3X_MI_BAY3D_DS_WR_SIZE, b3d->ds_size);
+		for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_IIR_WR_BASE,
+					  b3d->iir[core].dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_IIR_RD_BASE,
+					  b3d->iir[core].dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_CUR_WR_BASE,
+					  b3d->cur[core].dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_CUR_RD_BASE,
+					  b3d->cur[core].dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_DS_WR_BASE,
+					  b3d->ds[core].dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_BAY3D_DS_RD_BASE,
+					  b3d->ds[core].dma_addr);
+		}
+		val |= ISP3X_MODULE_EN;
+		rkisp2_param_set_bits(params, ISP3X_MI_WR_CTRL2,
+				      RKISP2_BAY3D_MI_UPD);
+		fst = true;
+	}
+
+	rkisp2_write(rkisp2, ISP3X_BAY3D_CTRL, val);
+
+	if (fst)
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+				      ISP3X_RAW3D_FST_FRAME);
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -3338,11 +3483,11 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
  * First-frame bits in ISP_CTRL1. A handler sets one when it turns its module
  * on (vendor isp_<module>_enable()); vendor rkisp_params_clear_fstflg() clears
  * them at every frame end, before the next params buffer is applied.
- * RAW3D_FST_FRAME joins when Bayer 3DNR does.
  */
 #define RKISP2_PARAMS_FST_FRAME_BITS \
 	(ISP3X_YNR_FST_FRAME | ISP3X_ADRC_FST_FRAME | \
-	 ISP3X_DHAZ_FST_FRAME | ISP3X_CNR_FST_FRAME)
+	 ISP3X_DHAZ_FST_FRAME | ISP3X_CNR_FST_FRAME | \
+	 ISP3X_RAW3D_FST_FRAME)
 
 void rkisp2_params_isr(struct rkisp2_params *params)
 {
@@ -3423,6 +3568,180 @@ void rkisp2_params_post_configure(struct rkisp2_params *params)
 		return;
 
 	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_POST);
+}
+
+/*
+ * Bayer 3DNR buffer lifetime. Sizes as vendor rkisp_alloc_internal_buf():
+ * the core input aligned to 16 (the left, wider core in dual-ISP mode; both
+ * cores get the same sizes), IIR and current-frame buffers of
+ * (w + w / 8) * h * 2 bytes, a downscaled buffer of 2 * w * h / 64.
+ */
+static void rkisp2_bay3d_sizes(const struct rkisp2_device *rkisp2, u32 width,
+			       u32 height, u32 *iir, u32 *ds)
+{
+	u32 w = ALIGN(rkisp2_core_width(rkisp2, 0, width), 16);
+	u32 h = ALIGN(height, 16);
+
+	*iir = ALIGN((w + w / 8) * h * 2, 16);
+	*ds = 2 * ALIGN(w * h / 64, 16);
+}
+
+static void rkisp2_bay3d_free_buf(struct rkisp2_device *rkisp2,
+				  struct rkisp2_dummy_buffer *buf)
+{
+	if (buf->vaddr)
+		dma_free_attrs(rkisp2->dev, buf->size, buf->vaddr,
+			       buf->dma_addr, DMA_ATTR_NO_KERNEL_MAPPING);
+	buf->vaddr = NULL;
+}
+
+static void rkisp2_params_bay3d_free(struct rkisp2_params *params)
+{
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	unsigned int core;
+
+	for (core = 0; core < ARRAY_SIZE(b3d->iir); core++) {
+		rkisp2_bay3d_free_buf(params->rkisp2, &b3d->iir[core]);
+		rkisp2_bay3d_free_buf(params->rkisp2, &b3d->cur[core]);
+		rkisp2_bay3d_free_buf(params->rkisp2, &b3d->ds[core]);
+	}
+}
+
+static int rkisp2_bay3d_alloc_buf(struct rkisp2_device *rkisp2,
+				  struct rkisp2_dummy_buffer *buf, u32 size)
+{
+	buf->size = size;
+	/* The CPU never touches them: no kernel mapping, as the dummy buffer. */
+	buf->vaddr = dma_alloc_attrs(rkisp2->dev, size, &buf->dma_addr,
+				     GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
+	return buf->vaddr ? 0 : -ENOMEM;
+}
+
+/* All buffers of every core, or none (everything allocated is freed). */
+static int rkisp2_params_bay3d_alloc(struct rkisp2_params *params,
+				     u32 width, u32 height)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	unsigned int core;
+
+	memset(b3d->iir, 0, sizeof(b3d->iir));
+	memset(b3d->cur, 0, sizeof(b3d->cur));
+	memset(b3d->ds, 0, sizeof(b3d->ds));
+	rkisp2_bay3d_sizes(rkisp2, width, height, &b3d->iir_size,
+			   &b3d->ds_size);
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		if (rkisp2_bay3d_alloc_buf(rkisp2, &b3d->iir[core], b3d->iir_size) ||
+		    rkisp2_bay3d_alloc_buf(rkisp2, &b3d->cur[core], b3d->iir_size) ||
+		    rkisp2_bay3d_alloc_buf(rkisp2, &b3d->ds[core], b3d->ds_size)) {
+			rkisp2_params_bay3d_free(params);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+/* The buffer enables BAY3D (it was validated in buf_prepare). */
+static bool rkisp2_params_has_bay3d(const struct v4l2_isp_params_buffer *cfg)
+{
+	size_t offset = 0;
+
+	while (offset < cfg->data_size) {
+		const struct v4l2_isp_params_block_header *hdr =
+			(const void *)&cfg->data[offset];
+
+		if (hdr->type == RKISP2_PARAMS_BLOCK_BAY3D &&
+		    (hdr->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+			return true;
+		offset += hdr->size;
+	}
+	return false;
+}
+
+/*
+ * Stream start, before rkisp2_params_pre_configure(), with the ISP stopped
+ * and its interrupt quiet. 3DNR stays dormant unless a params buffer already
+ * queued enables BAY3D; then its buffers are allocated for this sink, and
+ * failing to allocate them fails the stream start. The module is turned off
+ * in either case, so a first enable always programs this stream's buffers
+ * (an enable left over from an earlier stream would point at freed memory).
+ */
+int rkisp2_params_bay3d_start(struct rkisp2_params *params,
+			      const struct v4l2_mbus_framefmt *sink_frm,
+			      bool bayer)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	struct rkisp2_params_buffer *buf;
+	bool wanted = false;
+	int ret;
+
+	if (WARN_ON(b3d->state == RKISP2_BAY3D_ARMED))
+		rkisp2_params_bay3d_stop(params);
+
+	rkisp2_write(rkisp2, ISP3X_BAY3D_CTRL,
+		     rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL) &
+		     RKISP2_BAY3D_CTRL_FIELDS & ~ISP3X_MODULE_EN);
+	rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL, RKISP2_GAIN_BAY3D);
+
+	if (bayer) {
+		spin_lock_irq(&params->buf_lock);
+		list_for_each_entry(buf, &params->params, queue) {
+			if (rkisp2_params_has_bay3d(buf->cfg)) {
+				wanted = true;
+				break;
+			}
+		}
+		spin_unlock_irq(&params->buf_lock);
+	}
+
+	if (!wanted) {
+		WRITE_ONCE(b3d->state, RKISP2_BAY3D_DORMANT);
+		return 0;
+	}
+
+	ret = rkisp2_params_bay3d_alloc(params, sink_frm->width,
+					sink_frm->height);
+	if (ret) {
+		dev_err(rkisp2->dev,
+			"no Bayer 3DNR buffers for %ux%u, stream not started\n",
+			sink_frm->width, sink_frm->height);
+		WRITE_ONCE(b3d->state, RKISP2_BAY3D_IDLE);
+		return ret;
+	}
+
+	dev_info(rkisp2->dev, "Bayer 3DNR armed: %u + %u + %u bytes x %u core(s)\n",
+		 b3d->iir_size, b3d->iir_size, b3d->ds_size,
+		 rkisp2_num_cores(rkisp2));
+	WRITE_ONCE(b3d->state, RKISP2_BAY3D_ARMED);
+	return 0;
+}
+
+/*
+ * Stream stop (and the stream start error paths), after rkisp2_isp_stop():
+ * the ISP is disabled and soft reset and its interrupt was synchronized, so
+ * nothing programs BAY3D any more. Turn the module and its MI channels off,
+ * give the MI a settle time, then free the memory.
+ */
+void rkisp2_params_bay3d_stop(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	bool armed = b3d->state == RKISP2_BAY3D_ARMED;
+
+	WRITE_ONCE(b3d->state, RKISP2_BAY3D_IDLE);
+	if (!armed)
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_BAY3D_CTRL, 0);
+	rkisp2_param_clear_bits(params, ISP3X_MI_WR_CTRL2, RKISP2_BAY3D_MI_UPD);
+	rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL, RKISP2_GAIN_BAY3D);
+	rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL);
+	msleep(RKISP2_BAY3D_SETTLE_MS);
+
+	rkisp2_params_bay3d_free(params);
+	dev_info(rkisp2->dev, "Bayer 3DNR buffers freed\n");
 }
 
 /*** V4L2 ***/
@@ -3613,7 +3932,19 @@ static int rkisp2_params_vb2_buf_prepare(struct vb2_buffer *vb)
 	if (ret)
 		return ret;
 
-	return rkisp2_params_check_meshes(params, params_buf->cfg);
+	ret = rkisp2_params_check_meshes(params, params_buf->cfg);
+	if (ret)
+		return ret;
+
+	/* 3DNR runs only in a stream that started with its buffers. */
+	if (READ_ONCE(params->bay3d.state) == RKISP2_BAY3D_DORMANT &&
+	    rkisp2_params_has_bay3d(params_buf->cfg)) {
+		dev_dbg(params->rkisp2->dev,
+			"BAY3D enable in a stream started without 3DNR\n");
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static void rkisp2_params_vb2_stop_streaming(struct vb2_queue *vq)

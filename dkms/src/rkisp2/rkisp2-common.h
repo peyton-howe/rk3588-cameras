@@ -398,6 +398,38 @@ struct rkisp2_params_mesh {
 };
 
 /*
+ * Bayer 3DNR state. IDLE: no stream. DORMANT: a stream runs without 3DNR
+ * buffers and an enabled BAY3D block is rejected. ARMED: a stream runs with
+ * them (allocated at stream start because a params buffer queued before it
+ * enabled BAY3D, freed at stream stop). Written in process context with the
+ * ISP stopped, read by the params interrupt path and buf_prepare.
+ */
+enum rkisp2_bay3d_state {
+	RKISP2_BAY3D_IDLE,
+	RKISP2_BAY3D_DORMANT,
+	RKISP2_BAY3D_ARMED,
+};
+
+/*
+ * struct rkisp2_bay3d - Bayer 3DNR DMA buffers, one set per core
+ *
+ * @iir:	previous-frame IIR buffer (read and write base)
+ * @cur:	current-frame buffer (read and write base)
+ * @ds:		downscaled buffer (read and write base)
+ * @iir_size:	bytes of each @iir and @cur buffer (MI_BAY3D_*_WR_SIZE)
+ * @ds_size:	bytes of each @ds buffer
+ * @state:	enum rkisp2_bay3d_state
+ */
+struct rkisp2_bay3d {
+	struct rkisp2_dummy_buffer iir[2];
+	struct rkisp2_dummy_buffer cur[2];
+	struct rkisp2_dummy_buffer ds[2];
+	u32 iir_size;
+	u32 ds_size;
+	enum rkisp2_bay3d_state state;
+};
+
+/*
  * Measurement engines whose stats block is in the stats buffer
  * (struct rkisp2_params.meas_stats). A Phase 3 params block sets its bit
  * when it enables the engine and clears it on disable; the stats ISR emits
@@ -432,6 +464,7 @@ struct rkisp2_params_mesh {
  * @apply_seq:			incremented once per rkisp2_params_configure()
  * @cac:			CAC mesh buffers
  * @ldch:			LDCH mesh buffers
+ * @bay3d:			Bayer 3DNR buffers and their state
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -456,6 +489,7 @@ struct rkisp2_params {
 	u32 apply_seq;
 	struct rkisp2_params_mesh cac;
 	struct rkisp2_params_mesh ldch;
+	struct rkisp2_bay3d bay3d;
 };
 
 /*
@@ -814,6 +848,10 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 				 const struct v4l2_mbus_framefmt *mp_src_frm,
 				 const struct v4l2_mbus_framefmt *sp_src_frm);
 void rkisp2_params_post_configure(struct rkisp2_params *params);
+int rkisp2_params_bay3d_start(struct rkisp2_params *params,
+			      const struct v4l2_mbus_framefmt *sink_frm,
+			      bool bayer);
+void rkisp2_params_bay3d_stop(struct rkisp2_params *params);
 
 void rkisp2_resizer_configure(struct rkisp2_resizer *rsz,
 			      struct v4l2_rect *crop);
