@@ -236,17 +236,22 @@ struct rkisp2_stats_bls {
  * @sum_bgain_big: B gain sum, big region (RAWAWB_SUM_BGAIN_BIG_n)
  * @wp_num_big: White-point count, big region (RAWAWB_WP_NUM_BIG_n)
  * @wp_num2: Second white-point count per detection region (RAWAWB_WPNUM2_n)
- * @sum_r_nor_multiwindow: R sum of each multiwindow, normal region
- * @sum_b_nor_multiwindow: B sum of each multiwindow, normal region
- * @wp_nm_nor_multiwindow: White-point count of each multiwindow, normal
- * @sum_r_big_multiwindow: R sum of each multiwindow, big region
- * @sum_b_big_multiwindow: B sum of each multiwindow, big region
- * @wp_nm_big_multiwindow: White-point count of each multiwindow, big
+ * @sum_r_nor_multiwindow: R sum, normal region, indexed by light source (see
+ *			   the multiwindow note below)
+ * @sum_b_nor_multiwindow: B sum, normal region, indexed by light source
+ * @wp_nm_nor_multiwindow: White-point count, normal region, indexed by light
+ *			   source
+ * @sum_r_big_multiwindow: R sum, big region, indexed by light source
+ * @sum_b_big_multiwindow: B sum, big region, indexed by light source
+ * @wp_nm_big_multiwindow: White-point count, big region, indexed by light
+ *			   source
  * @sum_r_exc: R sum of the first four exclusion regions (RAWAWB_SUM_R_EXCn)
  * @sum_b_exc: B sum of the first four exclusion regions
  * @wp_nm_exc: White-point count of the first four exclusion regions
  * @yhist_bin: White-point luma histogram, eight bins (RAWAWB_Y_HIST01..67,
- *	       16 bits per bin and core)
+ *	       16 bits per bin and core). It counts only while
+ *	       rkisp2_params_rawawb.wp_luma_wei_en[0] is set; it reads 0
+ *	       otherwise
  * @done: Nonzero when the measurement of this frame was read
  * @reserved: padding
  *
@@ -255,6 +260,16 @@ struct rkisp2_stats_bls {
  * filled from the same read of the RAM port. The block is only present
  * while a RKISP2_PARAMS_BLOCK_RAWAWB block has the module enabled. In
  * dual-ISP mode every field is the sum of the two cores.
+ *
+ * The *_multiwindow arrays are not one slot per multiwindow (board-confirmed
+ * on RK3588). Slot L, for L below the programmed light_num, holds the
+ * statistic of light source (detection region) L restricted to the main
+ * window intersected with the UNION of the multiwindows; a pixel in several
+ * multiwindows counts once. Slots at or above light_num are not updated and
+ * hold stale values, so do not read them. The window counters are 24 bits
+ * wide: the count wraps modulo 2^24, so a slot covering the whole main window
+ * (for example wp_nm_big_multiwindow[0] when the multiwindows cover it) is the
+ * main-window count wrapped at 24 bits, unlike the wider wp_num_* words.
  */
 struct rkisp2_stats_rawawb {
 	struct v4l2_isp_block_header header;
