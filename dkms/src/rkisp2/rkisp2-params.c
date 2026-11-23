@@ -1625,6 +1625,18 @@ static void rkisp2_params_gic(struct rkisp2_params *params,
 }
 
 /*
+ * While BAYNR, YNR, CNR or SHARP runs, its control register reads back with
+ * hardware status bits the driver never writes (RK3588 board readback:
+ * BAYNR bits 31 and 30, YNR and CNR bit 31, SHARP bit 30; vendor names
+ * YNR's ISP3X_YNR_EN_SHD, and DPCC/MPFBC/LDCV use the same WORKING bit 30,
+ * EN_SHD bit 31 layout). Vendor's enable functions for these four modify
+ * their software copy (isp3_param_read_cache()), which never holds them, so
+ * a read-modify-write of the hardware register here drops them first
+ * instead of writing them back.
+ */
+#define RKISP2_BAYNR_CTRL_STATUS	GENMASK(31, 30)
+
+/*
  * Bayer 2DNR. Vendor isp_baynr_config() keeps the CTRL enable bit, writes
  * the mode bits and the coefficients, and isp_baynr_enable() then sets or
  * clears ISP3X_MODULE_EN. Enable here writes CTRL once with the bit set.
@@ -1639,7 +1651,8 @@ static void rkisp2_params_baynr(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP3X_BAYNR_CTRL,
-					ISP3X_MODULE_EN);
+					ISP3X_MODULE_EN |
+					RKISP2_BAYNR_CTRL_STATUS);
 		return;
 	}
 
