@@ -1943,9 +1943,16 @@ static void rkisp2_params_sharp_curve(struct rkisp2_device *rkisp2, u32 reg,
 }
 
 /*
+ * SHARP_EN bit 30 reads back set while SHARP runs (RK3588), a hardware
+ * status bit the driver never writes (see RKISP2_BAYNR_CTRL_STATUS).
+ */
+#define RKISP2_SHARP_EN_STATUS		BIT(30)
+
+/*
  * Sharpen. Vendor isp_sharp_config() writes SHARP_EN (keeping the enable
  * bit) and the coefficients; isp_sharp_enable() sets or clears the enable
- * bit. Disable clears only that bit.
+ * bit. Disable clears only that bit (and the status bit, which is never
+ * written).
  */
 static void rkisp2_params_sharp(struct rkisp2_params *params,
 				union rkisp2_params_block block)
@@ -1957,7 +1964,7 @@ static void rkisp2_params_sharp(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP3X_SHARP_EN,
-					ISP3X_MODULE_EN);
+					ISP3X_MODULE_EN | RKISP2_SHARP_EN_STATUS);
 		return;
 	}
 
