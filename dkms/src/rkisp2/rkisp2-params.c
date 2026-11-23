@@ -59,6 +59,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_gain *gain;
 	const struct rkisp2_params_dpcc *dpcc;
 	const struct rkisp2_params_gic *gic;
+	const struct rkisp2_params_baynr *baynr;
 	const __u8 *data;
 };
 
@@ -100,6 +101,8 @@ static void rkisp2_params_dpcc(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
 static void rkisp2_params_gic(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
+static void rkisp2_params_baynr(struct rkisp2_params *params,
+				union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -138,6 +141,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GAIN, gain, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DPCC, dpcc, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GIC, gic, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAYNR, baynr, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -163,6 +167,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(GAIN, gain),
 	RKISP2_PARAMS_BLOCK_INFO(DPCC, dpcc),
 	RKISP2_PARAMS_BLOCK_INFO(GIC, gic),
+	RKISP2_PARAMS_BLOCK_INFO(BAYNR, baynr),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -171,6 +176,7 @@ static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
 /* Blocks stay a multiple of 8 bytes (v4l2-isp block size rule). */
 static_assert(sizeof(struct rkisp2_params_dpcc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_baynr) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -1539,6 +1545,62 @@ static void rkisp2_params_gic(struct rkisp2_params *params,
 		     RKISP2_CIF_ISP_PACK_2SHORT(arg->sigma_y[2 * i], 0));
 
 	rkisp2_param_set_bits(params, ISP3X_GIC_CONTROL, ISP3X_MODULE_EN);
+}
+
+/*
+ * Bayer 2DNR. Vendor isp_baynr_config() keeps the CTRL enable bit, writes
+ * the mode bits and the coefficients, and isp_baynr_enable() then sets or
+ * clears ISP3X_MODULE_EN. Enable here writes CTRL once with the bit set.
+ */
+static void rkisp2_params_baynr(struct rkisp2_params *params,
+				union rkisp2_params_block block)
+{
+	const struct rkisp2_params_baynr *arg = block.baynr;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i;
+	u32 val;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_BAYNR_CTRL,
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_BAYNR_DGAIN0,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->dgain[0], arg->dgain[1]));
+	rkisp2_write(rkisp2, ISP3X_BAYNR_DGAIN1, arg->dgain[2]);
+	rkisp2_write(rkisp2, ISP3X_BAYNR_PIXDIFF, arg->pix_diff);
+	rkisp2_write(rkisp2, ISP3X_BAYNR_THLD,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->softthld, arg->diff_thld));
+	rkisp2_write(rkisp2, ISP3X_BAYNR_W1_STRENG,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->reg_w1,
+						arg->bltflt_streng));
+
+	for (i = 0; i < RKISP2_BAYNR_XY_NUM / 2; i++) {
+		rkisp2_write(rkisp2, ISP3X_BAYNR_SIGMAX01 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sigma_x[2 * i],
+							arg->sigma_x[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_BAYNR_SIGMAY01 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sigma_y[2 * i],
+							arg->sigma_y[2 * i + 1]));
+	}
+
+	val = (arg->weit_d[2] & 0x3ff) << 20 |
+	      (arg->weit_d[1] & 0x3ff) << 10 |
+	      (arg->weit_d[0] & 0x3ff);
+	rkisp2_write(rkisp2, ISP3X_BAYNR_WRIT_D, val);
+	rkisp2_write(rkisp2, ISP3X_BAYNR_LG_OFF,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->lg2_off, arg->lg2_lgoff));
+	rkisp2_write(rkisp2, ISP3X_BAYNR_DAT_MAX, arg->dat_max & 0xfffff);
+
+	val = (arg->lg2_mode & 0x3) << 12 |
+	      (arg->gauss_en & 0x1) << 8 |
+	      (arg->log_bypass & 0x1) << 4 |
+	      ISP3X_MODULE_EN;
+	rkisp2_write(rkisp2, ISP3X_BAYNR_CTRL, val);
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,

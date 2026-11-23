@@ -241,6 +241,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_GAIN: ISP gain, shared by later modules
  * @RKISP2_PARAMS_BLOCK_DPCC: Defective pixel cluster correction (3 instances)
  * @RKISP2_PARAMS_BLOCK_GIC: Green imbalance correction
+ * @RKISP2_PARAMS_BLOCK_BAYNR: Bayer 2D noise reduction
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -264,6 +265,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_GAIN,
 	RKISP2_PARAMS_BLOCK_DPCC,
 	RKISP2_PARAMS_BLOCK_GIC,
+	RKISP2_PARAMS_BLOCK_BAYNR,
 };
 
 /**
@@ -1113,6 +1115,66 @@ struct rkisp2_params_gic {
 	__u8 reserved[3];
 } __attribute__((aligned(8)));
 
+/*
+ * Phase 2 blocks (BAYNR, YNR, CNR, SHARP, DRC, DHAZ, 3D LUT). Each is
+ * RKISP2_PARAMS_CONFIG_PRIO_PRE: vendor programs all of them in the same
+ * pass, before the ISP starts. Inside one params buffer the blocks are
+ * applied in buffer order, so send GAIN before CNR, DRC, dehaze and the
+ * 3D LUT (they read or clear ISP3X_GAIN_CTRL bits).
+ *
+ * With V4L2_ISP_PARAMS_FL_BLOCK_ENABLE a block is programmed and its module
+ * enable bit is set. With V4L2_ISP_PARAMS_FL_BLOCK_DISABLE only the enable
+ * bit is cleared (and, for the gain consumers, their ISP3X_GAIN_CTRL bit,
+ * as vendor does); the coefficients stay. Without either flag nothing is
+ * written. Bit widths in the kernel-doc are those of the register fields;
+ * the driver masks every field to its width.
+ */
+
+#define RKISP2_BAYNR_XY_NUM		16
+
+/**
+ * struct rkisp2_params_baynr - Bayer 2D noise reduction (BAYNR)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_BAYNR`.
+ * Fields are those vendor isp_baynr_config() writes (isp3x_baynr_cfg).
+ *
+ * @header: The RkISP2 parameters block header
+ * @dat_max: Data maximum, 20 bits
+ * @dgain: Digital gains 0, 1 and 2, 16 bits each
+ * @pix_diff: Pixel difference threshold, 16 bits
+ * @softthld: Soft threshold, 16 bits
+ * @diff_thld: Difference threshold, 16 bits
+ * @reg_w1: Weight 1, 16 bits
+ * @bltflt_streng: Bilateral filter strength, 16 bits
+ * @sigma_x: Noise curve x points, 16 bits each
+ * @sigma_y: Noise curve y points, 16 bits each
+ * @weit_d: Distance weights 0, 1 and 2, 10 bits each
+ * @lg2_off: Log2 offset, 16 bits
+ * @lg2_lgoff: Log2 log offset, 16 bits
+ * @lg2_mode: Log2 mode, 2 bits
+ * @gauss_en: Gauss filter enable, 1 bit
+ * @log_bypass: Log transform bypass, 1 bit
+ */
+struct rkisp2_params_baynr {
+	struct v4l2_isp_params_block_header header;
+	__u32 dat_max;
+	__u16 dgain[3];
+	__u16 pix_diff;
+	__u16 softthld;
+	__u16 diff_thld;
+	__u16 reg_w1;
+	__u16 bltflt_streng;
+	__u16 sigma_x[RKISP2_BAYNR_XY_NUM];
+	__u16 sigma_y[RKISP2_BAYNR_XY_NUM];
+	__u16 weit_d[3];
+	__u16 lg2_off;
+	__u16 lg2_lgoff;
+	__u8 lg2_mode;
+	__u8 gauss_en;
+	__u8 log_bypass;
+	__u8 reserved[7];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1132,6 +1194,7 @@ struct rkisp2_params_gic {
 	sizeof(struct rkisp2_params_cgc)			+\
 	sizeof(struct rkisp2_params_gain)			+\
 	sizeof(struct rkisp2_params_dpcc)			+\
-	sizeof(struct rkisp2_params_gic))
+	sizeof(struct rkisp2_params_gic)			+\
+	sizeof(struct rkisp2_params_baynr))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
