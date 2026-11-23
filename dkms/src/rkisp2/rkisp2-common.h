@@ -402,13 +402,9 @@ struct rkisp2_params_lut3d_buf {
  * @lut3d:			3D LUT DMA buffers (NULL vaddr if allocation failed)
  * @lut3d_idx:			the 3D LUT buffer the next 3DLUT block fills
  * @meas_stats:			RKISP2_MEAS_* engines a params block enabled,
- *				i.e. the engines that run in the next frame;
- *				cleared at stream start
- * @meas_stats_frame:		@meas_stats as it was for the frame that just
- *				ended, taken by rkisp2_params_isr() before it
- *				applies the next frame's params; the stats ISR,
- *				which runs after it, emits the Phase 3 blocks
- *				from this
+ *				read by the stats ISR (which runs before the
+ *				next frame's params are applied); cleared at
+ *				stream start
  * @afaemode:			the RAWAF block has AF-AE mode on: RAWAE_BIG1 is
  *				AF's AE window and RAWAE3 blocks are ignored
  *				(vendor afaemode_en); cleared at stream start
@@ -431,7 +427,6 @@ struct rkisp2_params {
 	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
 	unsigned int lut3d_idx;
 	u32 meas_stats;
-	u32 meas_stats_frame;
 	bool afaemode;
 };
 
