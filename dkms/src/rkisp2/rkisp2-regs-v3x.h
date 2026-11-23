@@ -3231,6 +3231,8 @@
 #define ISP3X_DHAZ_CKG_DIS		BIT(24)
 #define ISP3X_DHAZ_SOFT_WR_EN		BIT(25)
 #define ISP3X_DHAZ_ROUND_EN		BIT(26)
+/* Vendor isp_params_v3x.c ISP3X_SELF_FORCE_UPD, used on DHAZ_CTRL */
+#define ISP3X_DHAZ_SELF_FORCE_UPD	BIT(31)
 
 #define ISP39_DHAZ_IIR_RD_ID(x)		((x) & 0xff)
 #define ISP39_DHAZ_IIR_RD_P		BIT(8)

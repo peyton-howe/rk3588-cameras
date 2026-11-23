@@ -246,6 +246,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_CNR: Chroma noise reduction
  * @RKISP2_PARAMS_BLOCK_SHARP: Sharpening
  * @RKISP2_PARAMS_BLOCK_DRC: Dynamic range compression (tone mapping)
+ * @RKISP2_PARAMS_BLOCK_DHAZ: Dehaze and contrast enhancement
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -274,6 +275,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_CNR,
 	RKISP2_PARAMS_BLOCK_SHARP,
 	RKISP2_PARAMS_BLOCK_DRC,
+	RKISP2_PARAMS_BLOCK_DHAZ,
 };
 
 /**
@@ -859,8 +861,8 @@ struct rkisp2_params_cgc {
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
  * driver when any accepted bit is set. The driver ignores a bit until the
- * consuming module is wired: LSC and DRC are accepted; Bayer 3DNR and
- * HDR merge are still ignored.
+ * consuming module is wired: LSC, DRC and dehaze are accepted; Bayer
+ * 3DNR and HDR merge are still ignored.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)
@@ -1488,6 +1490,125 @@ struct rkisp2_params_drc {
 	__u8 enable_soft_thd;
 } __attribute__((aligned(8)));
 
+#define RKISP2_DHAZ_ENH_CURVE_NUM	17
+#define RKISP2_DHAZ_SIGMA_IDX_NUM	15
+#define RKISP2_DHAZ_SIGMA_LUT_NUM	17
+
+/**
+ * struct rkisp2_params_dhaz - Dehaze and enhancement (DHAZ)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_DHAZ`.
+ * Fields are those vendor isp_dhaz_config() writes (isp3x_dhaz_cfg), minus
+ * the soft write-back: vendor soft_wr_en, adp_*_wr and hist_wr[] are not
+ * here. Until the phase 4 statistics block exists the driver always clears
+ * the soft write enable (DHAZ_CTRL bit 25) and never writes the ADT_WR or
+ * HIST_WR registers, so the hardware runs its own histogram IIR.
+ *
+ * Enabling the module from the disabled state sets DHAZ_CTRL's self force
+ * update bit and ISP3X_DHAZ_FST_FRAME (cleared at the next frame end); in
+ * unite mode every write of an enabled module sets the force update bit,
+ * as vendor does. Disable clears the DHAZ_CTRL enable and RKISP2_GAIN_DHAZ
+ * in ISP3X_GAIN_CTRL.
+ *
+ * @header: The RkISP2 parameters block header
+ * @tmax_max: Transmission maximum, 16 bits
+ * @tmax_off: Transmission offset, 16 bits
+ * @hist_min: Histogram minimum, 16 bits
+ * @hist_gratio: Histogram gain ratio, 16 bits
+ * @hist_scale: Histogram scale, 16 bits
+ * @enhance_value: Enhance value, 16 bits
+ * @enhance_chroma: Enhance chroma, 16 bits
+ * @iir_wt_sigma: IIR weight sigma, 11 bits
+ * @iir_tmax_sigma: IIR transmission sigma, 11 bits
+ * @cfg_wt: Fixed weight, 9 bits
+ * @cfg_gratio: Fixed gain ratio, 16 bits
+ * @cfg_tmax: Fixed transmission maximum, 16 bits
+ * @range_sima: Bilateral filter range sigma, 9 bits
+ * @dc_weitcur: Dark channel current weight, 16 bits
+ * @bf_weight: Bilateral filter weight, 16 bits
+ * @enh_curve: Enhance curve, 16 bits each
+ * @sigma_lut: Gain sigma LUT, 16 bits each
+ * @round_en: Rounding enable, 1 bit
+ * @enhance_en: Enhance enable, 1 bit
+ * @air_lc_en: Air light local enable, 1 bit
+ * @hpara_en: Histogram parameter enable, 1 bit
+ * @hist_en: Histogram enable, 1 bit
+ * @dc_en: Dark channel enable, 1 bit
+ * @yblk_th: Y block threshold, 8 bits
+ * @yhist_th: Y histogram threshold, 8 bits
+ * @dc_max_th: Dark channel maximum threshold, 8 bits
+ * @dc_min_th: Dark channel minimum threshold, 8 bits
+ * @wt_max: Weight maximum, 8 bits
+ * @bright_max: Brightness maximum, 8 bits
+ * @bright_min: Brightness minimum, 8 bits
+ * @tmax_base: Transmission base, 8 bits
+ * @dark_th: Dark threshold, 8 bits
+ * @air_max: Air light maximum, 8 bits
+ * @air_min: Air light minimum, 8 bits
+ * @hist_k: Histogram k, 5 bits
+ * @hist_th_off: Histogram threshold offset, 8 bits
+ * @iir_sigma: IIR sigma, 8 bits
+ * @stab_fnum: Stable frame count, 5 bits
+ * @iir_air_sigma: IIR air light sigma, 8 bits
+ * @iir_pre_wet: IIR previous-frame weight, 4 bits
+ * @cfg_air: Fixed air light, 8 bits
+ * @cfg_alpha: Fixed alpha, 8 bits
+ * @space_sigma_pre: Previous-frame space sigma, 8 bits
+ * @space_sigma_cur: Current-frame space sigma, 8 bits
+ * @gaus_h: Gauss filter coefficients 0 to 2, 8 bits
+ * @sigma_idx: Gain sigma index, 8 bits each
+ */
+struct rkisp2_params_dhaz {
+	struct v4l2_isp_params_block_header header;
+	__u16 tmax_max;
+	__u16 tmax_off;
+	__u16 hist_min;
+	__u16 hist_gratio;
+	__u16 hist_scale;
+	__u16 enhance_value;
+	__u16 enhance_chroma;
+	__u16 iir_wt_sigma;
+	__u16 iir_tmax_sigma;
+	__u16 cfg_wt;
+	__u16 cfg_gratio;
+	__u16 cfg_tmax;
+	__u16 range_sima;
+	__u16 dc_weitcur;
+	__u16 bf_weight;
+	__u16 enh_curve[RKISP2_DHAZ_ENH_CURVE_NUM];
+	__u16 sigma_lut[RKISP2_DHAZ_SIGMA_LUT_NUM];
+	__u8 round_en;
+	__u8 enhance_en;
+	__u8 air_lc_en;
+	__u8 hpara_en;
+	__u8 hist_en;
+	__u8 dc_en;
+	__u8 yblk_th;
+	__u8 yhist_th;
+	__u8 dc_max_th;
+	__u8 dc_min_th;
+	__u8 wt_max;
+	__u8 bright_max;
+	__u8 bright_min;
+	__u8 tmax_base;
+	__u8 dark_th;
+	__u8 air_max;
+	__u8 air_min;
+	__u8 hist_k;
+	__u8 hist_th_off;
+	__u8 iir_sigma;
+	__u8 stab_fnum;
+	__u8 iir_air_sigma;
+	__u8 iir_pre_wet;
+	__u8 cfg_air;
+	__u8 cfg_alpha;
+	__u8 space_sigma_pre;
+	__u8 space_sigma_cur;
+	__u8 gaus_h[3];
+	__u8 sigma_idx[RKISP2_DHAZ_SIGMA_IDX_NUM];
+	__u8 reserved[1];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1512,6 +1633,7 @@ struct rkisp2_params_drc {
 	sizeof(struct rkisp2_params_ynr)			+\
 	sizeof(struct rkisp2_params_cnr)			+\
 	sizeof(struct rkisp2_params_sharp)			+\
-	sizeof(struct rkisp2_params_drc))
+	sizeof(struct rkisp2_params_drc)			+\
+	sizeof(struct rkisp2_params_dhaz))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

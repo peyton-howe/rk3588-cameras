@@ -64,6 +64,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_cnr *cnr;
 	const struct rkisp2_params_sharp *sharp;
 	const struct rkisp2_params_drc *drc;
+	const struct rkisp2_params_dhaz *dhaz;
 	const __u8 *data;
 };
 
@@ -115,6 +116,8 @@ static void rkisp2_params_sharp(struct rkisp2_params *params,
 				union rkisp2_params_block block);
 static void rkisp2_params_drc(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
+static void rkisp2_params_dhaz(struct rkisp2_params *params,
+			       union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -158,6 +161,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CNR, cnr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(SHARP, sharp, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DRC, drc, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DHAZ, dhaz, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -188,6 +192,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(CNR, cnr),
 	RKISP2_PARAMS_BLOCK_INFO(SHARP, sharp),
 	RKISP2_PARAMS_BLOCK_INFO(DRC, drc),
+	RKISP2_PARAMS_BLOCK_INFO(DHAZ, dhaz),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -201,6 +206,7 @@ static_assert(sizeof(struct rkisp2_params_ynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_cnr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_sharp) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_drc) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_dhaz) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -227,7 +233,8 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * the LDCH handler, when it arrives, must refuse to enable while
  * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
  */
-#define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC)
+#define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
+				 RKISP2_GAIN_DHAZ)
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -2051,6 +2058,120 @@ static void rkisp2_params_drc(struct rkisp2_params *params,
 		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
 				      ISP3X_ADRC_FST_FRAME);
 	}
+}
+
+/*
+ * Dehaze. Vendor isp_dhaz_config() rebuilds DHAZ_CTRL from the enable bit
+ * and the feature bits and writes the coefficients; isp_dhaz_enable() then
+ * sets the enable and self force update bits and ISP3X_DHAZ_FST_FRAME when
+ * the module was off, or on disable clears the enable and the dehaze bit of
+ * ISP3X_GAIN_CTRL. In unite mode an enabled module also gets the force
+ * update bit on every write. CTRL is written once here with the end value.
+ *
+ * Until phase 4 the soft write-back stays off: DHAZ_CTRL bit 25 is always
+ * clear and ADT_WR0/1 and HIST_WR0..21 are never written.
+ */
+static void rkisp2_params_dhaz(struct rkisp2_params *params,
+			       union rkisp2_params_block block)
+{
+	const struct rkisp2_params_dhaz *arg = block.dhaz;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i;
+	bool was_on;
+	u32 ctrl, val;
+
+	ctrl = rkisp2_read(rkisp2, ISP3X_DHAZ_CTRL);
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		if (ctrl & ISP3X_DHAZ_ENMUX) {
+			rkisp2_write(rkisp2, ISP3X_DHAZ_CTRL,
+				     ctrl & ~ISP3X_DHAZ_ENMUX);
+			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
+						RKISP2_GAIN_DHAZ);
+		}
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	was_on = ctrl & ISP3X_DHAZ_ENMUX;
+
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP0,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->dc_min_th, arg->dc_max_th,
+					       arg->yhist_th, arg->yblk_th));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP1,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->bright_min, arg->bright_max,
+					       arg->wt_max, 0));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP2,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->air_min, arg->air_max,
+					       arg->dark_th, arg->tmax_base));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP_TMAX,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->tmax_off, arg->tmax_max));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP_HIST0,
+		     (u32)arg->hist_min << 16 |
+		     arg->hist_th_off << 8 |
+		     (arg->hist_k & 0x1f));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP_HIST1,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->hist_scale, arg->hist_gratio));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_ENHANCE,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->enhance_chroma,
+						arg->enhance_value));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_IIR0,
+		     (arg->iir_wt_sigma & 0x7ff) << 16 |
+		     arg->iir_sigma << 8 |
+		     (arg->stab_fnum & 0x1f));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_IIR1,
+		     (arg->iir_pre_wet & 0xf) << 24 |
+		     (arg->iir_tmax_sigma & 0x7ff) << 8 |
+		     arg->iir_air_sigma);
+	rkisp2_write(rkisp2, ISP3X_DHAZ_SOFT_CFG0,
+		     (arg->cfg_wt & 0x1ff) << 16 |
+		     arg->cfg_air << 8 |
+		     arg->cfg_alpha);
+	rkisp2_write(rkisp2, ISP3X_DHAZ_SOFT_CFG1,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->cfg_tmax, arg->cfg_gratio));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_BF_SIGMA,
+		     (arg->range_sima & 0x1ff) << 16 |
+		     arg->space_sigma_pre << 8 |
+		     arg->space_sigma_cur);
+	rkisp2_write(rkisp2, ISP3X_DHAZ_BF_WET,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->bf_weight, arg->dc_weitcur));
+
+	rkisp2_params_curve17(rkisp2, ISP3X_DHAZ_ENH_CURVE0, arg->enh_curve);
+
+	rkisp2_write(rkisp2, ISP3X_DHAZ_GAUS,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->gaus_h[0], arg->gaus_h[1],
+					       arg->gaus_h[2], 0));
+
+	/* 15 indices: four per register, the last register has three. */
+	for (i = 0; i < RKISP2_DHAZ_SIGMA_IDX_NUM / 4; i++)
+		rkisp2_write(rkisp2, ISP3X_DHAZ_GAIN_IDX0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_4BYTE(arg->sigma_idx[4 * i],
+						       arg->sigma_idx[4 * i + 1],
+						       arg->sigma_idx[4 * i + 2],
+						       arg->sigma_idx[4 * i + 3]));
+	rkisp2_write(rkisp2, ISP3X_DHAZ_GAIN_IDX0 + 4 * i,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->sigma_idx[4 * i],
+					       arg->sigma_idx[4 * i + 1],
+					       arg->sigma_idx[4 * i + 2], 0));
+
+	rkisp2_params_curve17(rkisp2, ISP3X_DHAZ_GAIN_LUT0, arg->sigma_lut);
+
+	val = (arg->enhance_en & 0x1) << 20 |
+	      (arg->air_lc_en & 0x1) << 16 |
+	      (arg->hpara_en & 0x1) << 12 |
+	      (arg->hist_en & 0x1) << 8 |
+	      (arg->dc_en & 0x1) << 4 |
+	      (arg->round_en & 0x1) << 26 |
+	      ISP3X_DHAZ_ENMUX;
+	if (!was_on || rkisp2_is_unite(rkisp2))
+		val |= ISP3X_DHAZ_SELF_FORCE_UPD;
+	rkisp2_write(rkisp2, ISP3X_DHAZ_CTRL, val);
+
+	if (!was_on)
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+				      ISP3X_DHAZ_FST_FRAME);
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,
