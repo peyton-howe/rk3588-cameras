@@ -57,6 +57,8 @@ union rkisp2_params_block {
 	const struct rkisp2_params_ie *ie;
 	const struct rkisp2_params_cgc *cgc;
 	const struct rkisp2_params_gain *gain;
+	const struct rkisp2_params_dpcc *dpcc;
+	const struct rkisp2_params_gic *gic;
 	const __u8 *data;
 };
 
@@ -94,6 +96,10 @@ static void rkisp2_params_cgc(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_gain(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
+static void rkisp2_params_dpcc(struct rkisp2_params *params,
+			       union rkisp2_params_block block);
+static void rkisp2_params_gic(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -130,6 +136,8 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(IE, ie, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CGC, cgc, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GAIN, gain, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DPCC, dpcc, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GIC, gic, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -153,10 +161,19 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(IE, ie),
 	RKISP2_PARAMS_BLOCK_INFO(CGC, cgc),
 	RKISP2_PARAMS_BLOCK_INFO(GAIN, gain),
+	RKISP2_PARAMS_BLOCK_INFO(DPCC, dpcc),
+	RKISP2_PARAMS_BLOCK_INFO(GIC, gic),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
 	      ARRAY_SIZE(rkisp2_params_block_types_info));
+
+/* Blocks stay a multiple of 8 bytes (v4l2-isp block size rule). */
+static_assert(sizeof(struct rkisp2_params_dpcc) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
+/* The DPCC instances are 0x100 apart and have identical layouts. */
+static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
+static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
 
 /* The image-effect uAPI numbers are V4L2_COLORFX_* (7.3 v4l2-controls.h). */
 static_assert(RKISP2_IE_EFFECT_BW == V4L2_COLORFX_BW);
@@ -1312,6 +1329,216 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 	 * so it is not written here.
 	 */
 	rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, ctrl);
+}
+
+/*
+ * DPCC. Vendor isp_dpcc_config() writes one value set to the three instances
+ * (ISP3X_DPCC0/1/2_*, 0x100 apart), keeping each MODE enable bit, and
+ * isp_dpcc_enable() then sets or clears that bit. This follows that, with two
+ * differences. The block can address a subset of the instances
+ * (rkisp2_params_dpcc.instances), and the bad-pixel table is written entry by
+ * entry. Vendor writes BPT_ADDR and BPT_DATA once and writes the BP_CNT status
+ * register, which is not done here.
+ */
+#define RKISP2_DPCC_REG(inst, reg) \
+	((reg) + (inst) * (ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE))
+
+static void rkisp2_params_dpcc_set(struct rkisp2_device *rkisp2,
+				   unsigned int inst, unsigned int n,
+				   const struct rkisp2_params_dpcc_set *s)
+{
+	/* Per set: METHODS_SET_n is 4 bytes apart, the five others 0x14. */
+	const u32 line = RKISP2_DPCC_REG(inst, ISP3X_DPCC0_LINE_THRESH_1) +
+			 n * (ISP3X_DPCC0_LINE_THRESH_2 - ISP3X_DPCC0_LINE_THRESH_1);
+
+	rkisp2_write(rkisp2,
+		     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_METHODS_SET_1) + 4 * n,
+		     (s->methods_rb & 0x3f) << 8 | (s->methods_g & 0x3f));
+	rkisp2_write(rkisp2, line,
+		     RKISP2_CIF_ISP_PACK_4BYTE(s->line_thr_g, s->line_thr_rb,
+					       s->mindis_g, s->mindis_rb));
+	rkisp2_write(rkisp2, line + 0x04,
+		     RKISP2_CIF_ISP_PACK_4BYTE(s->line_mad_fac_g,
+					       s->line_mad_fac_rb,
+					       s->dis_scale_max,
+					       s->dis_scale_min));
+	rkisp2_write(rkisp2, line + 0x08,
+		     RKISP2_CIF_ISP_PACK_4BYTE(s->pg_fac_g, s->pg_fac_rb, 0, 0));
+	rkisp2_write(rkisp2, line + 0x0c,
+		     RKISP2_CIF_ISP_PACK_4BYTE(s->rnd_thr_g, s->rnd_thr_rb, 0, 0));
+	rkisp2_write(rkisp2, line + 0x10,
+		     RKISP2_CIF_ISP_PACK_4BYTE(s->rg_fac_g, s->rg_fac_rb, 0, 0));
+}
+
+static void rkisp2_params_dpcc(struct rkisp2_params *params,
+			       union rkisp2_params_block block)
+{
+	const struct rkisp2_params_dpcc *arg = block.dpcc;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int mask = arg->instances;
+	unsigned int inst, i;
+	u32 ro_lim, rnd_offs, val;
+
+	if (mask & ~(BIT(RKISP2_DPCC_INSTANCES) - 1)) {
+		dev_warn_ratelimited(rkisp2->dev, "dpcc: bad instances 0x%x\n",
+				     mask);
+		return;
+	}
+	if (!mask)
+		mask = BIT(RKISP2_DPCC_INSTANCES) - 1;
+
+	/* Disable clears only the module enable bit and keeps the config. */
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		for (inst = 0; inst < RKISP2_DPCC_INSTANCES; inst++)
+			if (mask & BIT(inst))
+				rkisp2_param_clear_bits(params,
+					RKISP2_DPCC_REG(inst, ISP3X_DPCC0_MODE),
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	if (arg->bpt_count > RKISP2_DPCC_BPT_MAX) {
+		dev_warn_ratelimited(rkisp2->dev, "dpcc: %u bad pixels, max %u\n",
+				     arg->bpt_count, RKISP2_DPCC_BPT_MAX);
+		return;
+	}
+
+	for (inst = 0; inst < RKISP2_DPCC_INSTANCES; inst++) {
+		if (!(mask & BIT(inst)))
+			continue;
+
+		rkisp2_write(rkisp2,
+			     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_OUTPUT_MODE),
+			     arg->output_mode & 0x7f);
+		rkisp2_write(rkisp2,
+			     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_SET_USE),
+			     arg->set_use & 0xf);
+
+		ro_lim = 0;
+		rnd_offs = 0;
+		for (i = 0; i < 3; i++) {
+			const struct rkisp2_params_dpcc_set *s = &arg->set[i];
+
+			rkisp2_params_dpcc_set(rkisp2, inst, i, s);
+			ro_lim |= ((s->ro_lim_rb & 3) << 2 |
+				   (s->ro_lim_g & 3)) << (4 * i);
+			rnd_offs |= ((s->rnd_offs_rb & 3) << 2 |
+				     (s->rnd_offs_g & 3)) << (4 * i);
+		}
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_RO_LIMITS),
+			     ro_lim);
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_RND_OFFS),
+			     rnd_offs);
+
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_BPT_CTRL),
+			     arg->bpt_ctrl & RKISP2_DPCC_BPT_MASK);
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_BPT_NUMBER),
+			     arg->bpt_count);
+		for (i = 0; i < arg->bpt_count; i++) {
+			rkisp2_write(rkisp2,
+				     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_BPT_ADDR), i);
+			rkisp2_write(rkisp2,
+				     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_BPT_DATA),
+				     RKISP2_CIF_ISP_PACK_2SHORT(arg->bp[i].h,
+								arg->bp[i].v));
+		}
+
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_EN),
+			     arg->pdaf_en & 1);
+		rkisp2_write(rkisp2,
+			     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_POINT_EN),
+			     arg->pdaf_point_en);
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_OFFSET),
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->pdaf_offset_x,
+							arg->pdaf_offset_y));
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_WRAP),
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->pdaf_wrap_x,
+							arg->pdaf_wrap_y));
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_SCOPE),
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->pdaf_wrap_x_num,
+							arg->pdaf_wrap_y_num));
+		for (i = 0; i < RKISP2_DPCC_PDAF_POINTS / 2; i++)
+			rkisp2_write(rkisp2,
+				     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_POINT_0) + 4 * i,
+				     RKISP2_CIF_ISP_PACK_4BYTE(arg->point[2 * i].x,
+							       arg->point[2 * i].y,
+							       arg->point[2 * i + 1].x,
+							       arg->point[2 * i + 1].y));
+		rkisp2_write(rkisp2,
+			     RKISP2_DPCC_REG(inst, ISP3X_DPCC0_PDAF_FORWARD_MED),
+			     arg->pdaf_forward_med);
+
+		/* MODE last: it carries the enable bit. */
+		val = (arg->mode & (RKISP2_DPCC_MODE_STAGE1_EN |
+				    RKISP2_DPCC_MODE_GRAYSCALE)) | ISP3X_MODULE_EN;
+		rkisp2_write(rkisp2, RKISP2_DPCC_REG(inst, ISP3X_DPCC0_MODE), val);
+	}
+}
+
+/*
+ * GIC. Vendor isp_gic_config() writes DIFF_PARA1..4, NOISE_PARA1/2 and the
+ * sigma curve (15 points in 8 registers, the last one half empty).
+ * isp_gic_enable() writes the whole GIC_CONTROL (only bit 0 is used). Here
+ * disable clears just that bit.
+ */
+static void rkisp2_params_gic(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_gic *arg = block.gic;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i;
+	u32 val;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_GIC_CONTROL,
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	val = (arg->min_grad_thr_dark2 & 0x3ff) << 20 |
+	      (arg->min_grad_thr_dark1 & 0x3ff) << 10 |
+	      (arg->min_busy_thre & 0x3ff);
+	rkisp2_write(rkisp2, ISP3X_GIC_DIFF_PARA1, val);
+
+	val = (arg->dark_thre & 0x7ff) << 21 |
+	      (arg->max_cor_v_both & 0x3ff) << 11 |
+	      (arg->dark_thre_hi & 0x7ff);
+	rkisp2_write(rkisp2, ISP3X_GIC_DIFF_PARA2, val);
+
+	val = (arg->kgrad2_dark & 0xf) << 28 |
+	      (arg->kgrad1_dark & 0xf) << 24 |
+	      (arg->strength_global_fix & 0xff) << 16 |
+	      (arg->dark_thre_step & 0xf) << 12 |
+	      (arg->kgrad2 & 0xf) << 8 |
+	      (arg->kgrad1 & 0xf) << 4 |
+	      (arg->gb_thre & 0xf);
+	rkisp2_write(rkisp2, ISP3X_GIC_DIFF_PARA3, val);
+
+	val = (arg->max_cor_v & 0x3ff) << 20 |
+	      (arg->min_grad_thr2 & 0x3ff) << 10 |
+	      (arg->min_grad_thr1 & 0x3ff);
+	rkisp2_write(rkisp2, ISP3X_GIC_DIFF_PARA4, val);
+
+	val = (arg->gr_ratio & 0x3) << 28 |
+	      (arg->noise_scale & 0x7f) << 12 |
+	      (arg->noise_base & 0xfff);
+	rkisp2_write(rkisp2, ISP3X_GIC_NOISE_PARA1, val);
+	rkisp2_write(rkisp2, ISP3X_GIC_NOISE_PARA2, arg->diff_clip);
+
+	for (i = 0; i < RKISP2_GIC_SIGMA_Y_NUM / 2; i++)
+		rkisp2_write(rkisp2, ISP3X_GIC_SIGMA_VALUE0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->sigma_y[2 * i],
+							arg->sigma_y[2 * i + 1]));
+	rkisp2_write(rkisp2, ISP3X_GIC_SIGMA_VALUE0 + 4 * i,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->sigma_y[2 * i], 0));
+
+	rkisp2_param_set_bits(params, ISP3X_GIC_CONTROL, ISP3X_MODULE_EN);
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,

@@ -239,6 +239,8 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_IE: Image effects
  * @RKISP2_PARAMS_BLOCK_CGC: Color gamut compression
  * @RKISP2_PARAMS_BLOCK_GAIN: ISP gain, shared by later modules
+ * @RKISP2_PARAMS_BLOCK_DPCC: Defective pixel cluster correction (3 instances)
+ * @RKISP2_PARAMS_BLOCK_GIC: Green imbalance correction
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -260,6 +262,8 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_IE,
 	RKISP2_PARAMS_BLOCK_CGC,
 	RKISP2_PARAMS_BLOCK_GAIN,
+	RKISP2_PARAMS_BLOCK_DPCC,
+	RKISP2_PARAMS_BLOCK_GIC,
 };
 
 /**
@@ -875,6 +879,240 @@ struct rkisp2_params_gain {
 	__u32 consumers;
 } __attribute__((aligned(8)));
 
+/*
+ * DPCC. ISP30 has three identical instances (registers at 0x3400, 0x3500 and
+ * 0x3600). Vendor isp_dpcc_config() writes the same values to all three, so one
+ * struct describes them; @instances picks which of them it is applied to.
+ *
+ * Bits of the 6-bit method masks (the vendor *_enable and sw_rk_*_en bytes),
+ * one mask for the green and one for the red/blue pixels of each set:
+ */
+#define RKISP2_DPCC_METHOD_PG		(1U << 0)	/* peak gradient */
+#define RKISP2_DPCC_METHOD_LC		(1U << 1)	/* line check */
+#define RKISP2_DPCC_METHOD_RO		(1U << 2)	/* rank order */
+#define RKISP2_DPCC_METHOD_RND		(1U << 3)	/* rank neighbor difference */
+#define RKISP2_DPCC_METHOD_RG		(1U << 4)	/* rank gradient */
+#define RKISP2_DPCC_METHOD_RK		(1U << 5)	/* Rockchip method */
+
+/* @mode bits (DPCC_MODE without the enable bit) */
+#define RKISP2_DPCC_MODE_GRAYSCALE	(1U << 1)
+#define RKISP2_DPCC_MODE_STAGE1_EN	(1U << 2)
+
+/* @output_mode bits (DPCC_OUTPUT_MODE) */
+#define RKISP2_DPCC_OUT_INCL_G_CENTER	(1U << 0)
+#define RKISP2_DPCC_OUT_INCL_RB_CENTER	(1U << 1)
+#define RKISP2_DPCC_OUT_G_3X3		(1U << 2)
+#define RKISP2_DPCC_OUT_RB_3X3		(1U << 3)
+#define RKISP2_DPCC_OUT_DPCC_OUTPUT_SEL	(1U << 4)
+#define RKISP2_DPCC_OUT_RK_OUT_SEL(x)	(((x) & 3U) << 5)
+
+/* @set_use bits (DPCC_SET_USE) */
+#define RKISP2_DPCC_SET_USE_1		(1U << 0)
+#define RKISP2_DPCC_SET_USE_2		(1U << 1)
+#define RKISP2_DPCC_SET_USE_3		(1U << 2)
+#define RKISP2_DPCC_SET_USE_FIX		(1U << 3)
+
+/* @bpt_ctrl bits (DPCC_BPT_CTRL) */
+#define RKISP2_DPCC_BPT_DET_EN		(1U << 0)
+#define RKISP2_DPCC_BPT_COR_EN		(1U << 1)
+#define RKISP2_DPCC_BPT_USE_SET_1	(1U << 4)
+#define RKISP2_DPCC_BPT_USE_SET_2	(1U << 5)
+#define RKISP2_DPCC_BPT_USE_SET_3	(1U << 6)
+#define RKISP2_DPCC_BPT_USE_FIX_SET	(1U << 7)
+#define RKISP2_DPCC_BPT_INCL_G_CENTER	(1U << 8)
+#define RKISP2_DPCC_BPT_INCL_RB_CENTER	(1U << 9)
+#define RKISP2_DPCC_BPT_G_3X3		(1U << 10)
+#define RKISP2_DPCC_BPT_RB_3X3		(1U << 11)
+
+/* Defined @bpt_ctrl bits; bits 2, 3 and 12 to 15 are not used by the hardware */
+#define RKISP2_DPCC_BPT_MASK		0x0ff3
+
+#define RKISP2_DPCC_INSTANCES		3
+#define RKISP2_DPCC_PDAF_POINTS		16
+#define RKISP2_DPCC_BPT_MAX		64
+
+/**
+ * struct rkisp2_params_dpcc_set - One DPCC method set
+ *
+ * Field order follows the vendor register packing (isp_dpcc_config()), green
+ * first. All fields are 8 bits wide in the registers except the three 2-bit
+ * ones noted below.
+ *
+ * @line_thr_g: Line check threshold, green
+ * @line_thr_rb: Line check threshold, red/blue
+ * @mindis_g: Line check minimum distance, green
+ * @mindis_rb: Line check minimum distance, red/blue
+ * @line_mad_fac_g: Line check MAD factor, green
+ * @line_mad_fac_rb: Line check MAD factor, red/blue
+ * @dis_scale_max: Line check distance scale, maximum
+ * @dis_scale_min: Line check distance scale, minimum
+ * @pg_fac_g: Peak gradient factor, green
+ * @pg_fac_rb: Peak gradient factor, red/blue
+ * @rnd_thr_g: Rank neighbor difference threshold, green
+ * @rnd_thr_rb: Rank neighbor difference threshold, red/blue
+ * @rg_fac_g: Rank gradient factor, green
+ * @rg_fac_rb: Rank gradient factor, red/blue
+ * @methods_g: Enabled methods for green, OR of RKISP2_DPCC_METHOD_* (6 bits)
+ * @methods_rb: Enabled methods for red/blue, same bits (6 bits)
+ * @ro_lim_g: Rank order limit, green (2 bits)
+ * @ro_lim_rb: Rank order limit, red/blue (2 bits)
+ * @rnd_offs_g: Rank neighbor difference offset, green (2 bits)
+ * @rnd_offs_rb: Rank neighbor difference offset, red/blue (2 bits)
+ */
+struct rkisp2_params_dpcc_set {
+	__u8 line_thr_g;
+	__u8 line_thr_rb;
+	__u8 mindis_g;
+	__u8 mindis_rb;
+	__u8 line_mad_fac_g;
+	__u8 line_mad_fac_rb;
+	__u8 dis_scale_max;
+	__u8 dis_scale_min;
+	__u8 pg_fac_g;
+	__u8 pg_fac_rb;
+	__u8 rnd_thr_g;
+	__u8 rnd_thr_rb;
+	__u8 rg_fac_g;
+	__u8 rg_fac_rb;
+	__u8 methods_g;
+	__u8 methods_rb;
+	__u8 ro_lim_g;
+	__u8 ro_lim_rb;
+	__u8 rnd_offs_g;
+	__u8 rnd_offs_rb;
+};
+
+/** struct rkisp2_params_dpcc_point - One PDAF point position, in pixels */
+struct rkisp2_params_dpcc_point {
+	__u8 x;
+	__u8 y;
+};
+
+/** struct rkisp2_params_dpcc_bp - One entry of the bad-pixel table */
+struct rkisp2_params_dpcc_bp {
+	__u16 h;
+	__u16 v;
+};
+
+/**
+ * struct rkisp2_params_dpcc - Defective pixel cluster correction
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_DPCC`.
+ * With V4L2_ISP_PARAMS_FL_BLOCK_ENABLE the block is programmed and the
+ * module enable bit of every selected instance is set. With
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE only that enable bit is cleared and
+ * the method sets stay as written. Without either flag nothing happens.
+ *
+ * The bad-pixel table is part of the block: the driver writes
+ * @bpt_count entries through BPT_ADDR/BPT_DATA, no pointer is involved.
+ * A block with @bpt_count above RKISP2_DPCC_BPT_MAX or an @instances
+ * with bits outside 0x7 is ignored whole. The registers do not take the
+ * vendor's separate "bp_cnt" write (a status counter), so it is not here.
+ *
+ * @header: The RkISP2 parameters block header
+ * @instances: Bit n selects DPCC instance n (n = 0..2). 0 selects all three.
+ * @mode: OR of RKISP2_DPCC_MODE_*
+ * @output_mode: OR of RKISP2_DPCC_OUT_* (7 bits)
+ * @set_use: OR of RKISP2_DPCC_SET_USE_* (4 bits)
+ * @bpt_ctrl: OR of RKISP2_DPCC_BPT_*; other bits are dropped
+ * @bpt_count: Number of valid @bp entries, at most RKISP2_DPCC_BPT_MAX
+ * @set: Method sets 1 to 3
+ * @pdaf_en: Non-zero enables the PDAF point correction (1 bit)
+ * @pdaf_forward_med: PDAF forward-median mode (8 bits)
+ * @pdaf_point_en: Bit n enables PDAF point n (16 bits)
+ * @pdaf_offset_x: PDAF grid offset, x
+ * @pdaf_offset_y: PDAF grid offset, y
+ * @pdaf_wrap_x: PDAF grid period, x
+ * @pdaf_wrap_y: PDAF grid period, y
+ * @pdaf_wrap_x_num: PDAF grid repeat count, x
+ * @pdaf_wrap_y_num: PDAF grid repeat count, y
+ * @point: The 16 PDAF points, packed two per register
+ * @bp: Bad-pixel table, @bpt_count entries
+ */
+struct rkisp2_params_dpcc {
+	struct v4l2_isp_params_block_header header;
+	__u8 instances;
+	__u8 mode;
+	__u8 output_mode;
+	__u8 set_use;
+	__u16 bpt_ctrl;
+	__u16 bpt_count;
+	struct rkisp2_params_dpcc_set set[3];
+	__u8 pdaf_en;
+	__u8 pdaf_forward_med;
+	__u16 pdaf_point_en;
+	__u16 pdaf_offset_x;
+	__u16 pdaf_offset_y;
+	__u16 pdaf_wrap_x;
+	__u16 pdaf_wrap_y;
+	__u16 pdaf_wrap_x_num;
+	__u16 pdaf_wrap_y_num;
+	struct rkisp2_params_dpcc_point point[RKISP2_DPCC_PDAF_POINTS];
+	__u8 reserved[4];
+	struct rkisp2_params_dpcc_bp bp[RKISP2_DPCC_BPT_MAX];
+} __attribute__((aligned(8)));
+
+#define RKISP2_GIC_SIGMA_Y_NUM		15
+
+/**
+ * struct rkisp2_params_gic - Green imbalance correction
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_GIC`.
+ * Fields are vendor isp21_gic_cfg (what isp_gic_config() consumes). Bit
+ * widths are those of the register fields. With
+ * V4L2_ISP_PARAMS_FL_BLOCK_ENABLE the block is programmed and GIC_CONTROL
+ * bit 0 is set. With V4L2_ISP_PARAMS_FL_BLOCK_DISABLE only that bit is
+ * cleared. Without either flag nothing happens.
+ *
+ * @header: The RkISP2 parameters block header
+ * @min_grad_thr_dark2: 10 bits
+ * @min_grad_thr_dark1: 10 bits
+ * @min_busy_thre: 10 bits
+ * @dark_thre: 11 bits
+ * @max_cor_v_both: 10 bits
+ * @dark_thre_hi: 11 bits
+ * @max_cor_v: 10 bits
+ * @min_grad_thr2: 10 bits
+ * @min_grad_thr1: 10 bits
+ * @noise_base: 12 bits
+ * @diff_clip: 16 bits, written as the whole NOISE_PARA2 register
+ * @sigma_y: Sigma curve, 15 points of 16 bits
+ * @kgrad2_dark: 4 bits
+ * @kgrad1_dark: 4 bits
+ * @strength_global_fix: 8 bits
+ * @dark_thre_step: 4 bits
+ * @kgrad2: 4 bits
+ * @kgrad1: 4 bits
+ * @gb_thre: 4 bits
+ * @gr_ratio: 2 bits
+ * @noise_scale: 7 bits
+ */
+struct rkisp2_params_gic {
+	struct v4l2_isp_params_block_header header;
+	__u16 min_grad_thr_dark2;
+	__u16 min_grad_thr_dark1;
+	__u16 min_busy_thre;
+	__u16 dark_thre;
+	__u16 max_cor_v_both;
+	__u16 dark_thre_hi;
+	__u16 max_cor_v;
+	__u16 min_grad_thr2;
+	__u16 min_grad_thr1;
+	__u16 noise_base;
+	__u16 diff_clip;
+	__u16 sigma_y[RKISP2_GIC_SIGMA_Y_NUM];
+	__u8 kgrad2_dark;
+	__u8 kgrad1_dark;
+	__u8 strength_global_fix;
+	__u8 dark_thre_step;
+	__u8 kgrad2;
+	__u8 kgrad1;
+	__u8 gb_thre;
+	__u8 gr_ratio;
+	__u8 noise_scale;
+	__u8 reserved[3];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -892,6 +1130,8 @@ struct rkisp2_params_gain {
 	sizeof(struct rkisp2_params_cproc)			+\
 	sizeof(struct rkisp2_params_ie)				+\
 	sizeof(struct rkisp2_params_cgc)			+\
-	sizeof(struct rkisp2_params_gain))
+	sizeof(struct rkisp2_params_gain)			+\
+	sizeof(struct rkisp2_params_dpcc)			+\
+	sizeof(struct rkisp2_params_gic))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
