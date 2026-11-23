@@ -2812,7 +2812,7 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 		if (params->afaemode) {
 			rkisp2_param_clear_bits(params, big1,
 						ISP3X_RAWAE_BIG_EN |
-						RKISP2_MEAS_CTRL_DONE);
+						RKISP2_RAWAE_BIG_CTRL_STATUS);
 			rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC,
 						ISP2X_3A_RAWAE_BIG);
 			params->meas_stats &= ~RKISP2_MEAS_RAWAE3;
@@ -2961,7 +2961,7 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 	rkisp2_write(rkisp2, ISP3X_RAWAF_CTRL, val | ISP3X_RAWAF_EN);
 	if (params->afaemode) {
 		val = rkisp2_read(rkisp2, big1);
-		val &= ~RKISP2_MEAS_CTRL_DONE;
+		val &= ~RKISP2_RAWAE_BIG_CTRL_STATUS;
 		rkisp2_write(rkisp2, big1, val | ISP3X_RAWAE_BIG_EN);
 		rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAE_BIG);
 		params->meas_stats |= RKISP2_MEAS_RAWAE3;
