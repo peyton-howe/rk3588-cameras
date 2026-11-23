@@ -1139,8 +1139,10 @@ struct rkisp2_params_gic {
  * enable bit is set. With V4L2_ISP_PARAMS_FL_BLOCK_DISABLE only the enable
  * bit is cleared (and, for the gain consumers, their ISP3X_GAIN_CTRL bit,
  * as vendor does); the coefficients stay. Without either flag nothing is
- * written. Bit widths in the kernel-doc are those of the register fields;
- * the driver masks every field to its width.
+ * written. Bit widths in the kernel-doc are those of the register fields.
+ * Like vendor, the driver does not mask every field: a value wider than
+ * its field loses its high bits in the hardware (checked on RK3588 by
+ * reading the registers back), so keep each field within its width.
  */
 
 #define RKISP2_BAYNR_XY_NUM		16
@@ -1163,7 +1165,9 @@ struct rkisp2_params_gic {
  * @sigma_y: Noise curve y points, 16 bits each
  * @weit_d: Distance weights 0, 1 and 2, 10 bits each
  * @lg2_off: Log2 offset, 16 bits
- * @lg2_lgoff: Log2 log offset, 16 bits
+ * @lg2_lgoff: Log2 log offset, 16 bits. On RK3588 LG_OFF and DAT_MAX read
+ *	back as 0 whatever is written; rkaiq always writes 0x100, 0x8000 and
+ *	0xfffff for ISP30. Written as vendor does.
  * @lg2_mode: Log2 mode, 2 bits
  * @gauss_en: Gauss filter enable, 1 bit
  * @log_bypass: Log transform bypass, 1 bit
@@ -1226,8 +1230,8 @@ struct rkisp2_params_baynr {
  * @hi_min_adj: High-frequency minimum adjust, 16 bits
  * @lbf_weight_thres: Low bilateral filter weight threshold, 16 bits
  * @frame_full_size: Frame full size, 16 bits
- * @low_gauss1_coeff2: Gauss 1 coefficient 2, 16 bits
- * @low_gauss2_coeff2: Gauss 2 coefficient 2, 16 bits
+ * @low_gauss1_coeff2: Gauss 1 coefficient 2, at most 10 bits (rkaiq: 0..256)
+ * @low_gauss2_coeff2: Gauss 2 coefficient 2, at most 10 bits (rkaiq: 0..256)
  * @luma_points_x: Noise curve luma points, 16 bits each
  * @lsgm_y: Low-frequency sigma curve, 16 bits each
  * @hsgm_y: High-frequency sigma curve, 16 bits each
@@ -1319,15 +1323,16 @@ struct rkisp2_params_ynr {
  * @header: The RkISP2 parameters block header
  * @global_gain: Global gain, 10 bits
  * @hbf5_sigma: 5x5 high bilateral filter sigma, 16 bits
- * @lbf3_sigma: 3x3 low bilateral filter sigma, 16 bits
- * @lbf5_weit_src: 5x5 low bilateral filter source weight, 16 bits
+ * @lbf3_sigma: 3x3 low bilateral filter sigma, 13 bits (rkaiq: 0..8191)
+ * @lbf5_weit_src: 5x5 low bilateral filter source weight, at most 10 bits
+ *	(rkaiq: 0..128)
  * @thumb_mix_cur_en: Thumbnail mix current frame enable, 1 bit
  * @lq_bila_bypass: Low-quality bilateral bypass, 1 bit
  * @hq_bila_bypass: High-quality bilateral bypass, 1 bit
  * @exgain_bypass: External (GAIN block) gain bypass, 1 bit
  * @global_gain_alpha: Global gain alpha, 4 bits
  * @gain_1sigma: Gain 1 sigma, 8 bits
- * @gain_offset: Gain offset, 8 bits
+ * @gain_offset: Gain offset, 5 bits (rkaiq: 0..16)
  * @gain_iso: Gain ISO, 8 bits
  * @gain_uvgain: UV gains 0 and 1, 8 bits each
  * @lmed3_alpha: Low 3x3 median alpha, 8 bits
@@ -1383,11 +1388,12 @@ struct rkisp2_params_cnr {
  * @clip_hf: High-frequency clip curve, 10 bits each
  * @bypass: Module bypass, 1 bit
  * @center_mode: Center mode, 1 bit
- * @exgain_bypass: External (GAIN block) gain bypass, 1 bit
+ * @exgain_bypass: External (GAIN block) gain bypass, 1 bit. SHARP_EN bit 3
+ *	does not hold a 1 on RK3588 (ISP30 rkaiq always writes 0; ISP32 tunes it)
  * @pbf_ratio: Pre bilateral filter ratio, 8 bits
  * @gaus_ratio: Gauss filter ratio, 8 bits
  * @bf_ratio: Bilateral filter ratio, 8 bits
- * @sharp_ratio: Sharpening ratio, 8 bits
+ * @sharp_ratio: Sharpening ratio, 7 bits (0..127)
  * @luma_dx: Luma curve x steps (log2), 4 bits each
  * @bf_sigma_shift: Bilateral filter sigma shift, 4 bits
  * @pbf_sigma_shift: Pre bilateral filter sigma shift, 4 bits
@@ -1515,7 +1521,7 @@ struct rkisp2_params_drc {
  * @header: The RkISP2 parameters block header
  * @tmax_max: Transmission maximum, 16 bits
  * @tmax_off: Transmission offset, 16 bits
- * @hist_min: Histogram minimum, 16 bits
+ * @hist_min: Histogram minimum, 9 bits
  * @hist_gratio: Histogram gain ratio, 16 bits
  * @hist_scale: Histogram scale, 16 bits
  * @enhance_value: Enhance value, 16 bits
