@@ -1715,7 +1715,7 @@ static void rkisp2_params_ynr(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP3X_YNR_GLOBAL_CTRL,
-					ISP3X_MODULE_EN);
+					ISP3X_MODULE_EN | ISP3X_YNR_EN_SHD);
 		return;
 	}
 
