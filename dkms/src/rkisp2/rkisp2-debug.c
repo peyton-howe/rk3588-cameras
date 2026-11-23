@@ -199,6 +199,15 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(YNR_LSGM_Y_16),
 		RKISP2_DEBUG_REG3X(YNR_HSGM_Y_16),
 		RKISP2_DEBUG_REG3X(YNR_RNR_STRENGTH16),
+		/* CNR (CTRL bit 0 enable; EXGAIN bit 15 means global gain) */
+		RKISP2_DEBUG_REG3X(CNR_CTRL),
+		RKISP2_DEBUG_REG3X(CNR_EXGAIN),
+		RKISP2_DEBUG_REG3X(CNR_GAIN_PARA),
+		RKISP2_DEBUG_REG3X(CNR_LBF5_WEITD0_3),
+		RKISP2_DEBUG_REG3X(CNR_HBF5),
+		RKISP2_DEBUG_REG3X(CNR_LBF3),
+		RKISP2_DEBUG_REG3X(CNR_SIGMA0),
+		RKISP2_DEBUG_REG3X(CNR_SIGMA3),
 		{ /* Sentinel */ },
 	};
 	struct rkisp2_device *rkisp2 = m->private;

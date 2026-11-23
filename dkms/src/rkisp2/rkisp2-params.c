@@ -61,6 +61,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_gic *gic;
 	const struct rkisp2_params_baynr *baynr;
 	const struct rkisp2_params_ynr *ynr;
+	const struct rkisp2_params_cnr *cnr;
 	const __u8 *data;
 };
 
@@ -106,6 +107,8 @@ static void rkisp2_params_baynr(struct rkisp2_params *params,
 				union rkisp2_params_block block);
 static void rkisp2_params_ynr(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
+static void rkisp2_params_cnr(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -146,6 +149,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GIC, gic, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAYNR, baynr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(YNR, ynr, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CNR, cnr, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -173,6 +177,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(GIC, gic),
 	RKISP2_PARAMS_BLOCK_INFO(BAYNR, baynr),
 	RKISP2_PARAMS_BLOCK_INFO(YNR, ynr),
+	RKISP2_PARAMS_BLOCK_INFO(CNR, cnr),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -183,6 +188,7 @@ static_assert(sizeof(struct rkisp2_params_dpcc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_baynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ynr) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_cnr) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -198,16 +204,18 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 
 /*
  * Gain consumers the gain handler passes through to ISP3X_GAIN_CTRL. A bit
- * joins this mask in the phase that adds (or wires) its module: LSC, DRC,
- * dehaze and 3D LUT in phase 2, Bayer 3DNR with its DMA buffers, HDR merge
- * only once two exposures reach the ISP. Until then the bit is ignored.
+ * joins this mask in the commit that adds (or wires) its module: LSC with
+ * CNR (the first block whose result depends on the gain enable), then DRC,
+ * dehaze and 3D LUT. Bayer 3DNR joins with its DMA buffers, HDR merge only
+ * once two exposures reach the ISP. Until then the bit is ignored. Each
+ * consumer's disable path clears its own bit, as vendor isp_*_enable() do.
  *
  * LDCH has no GAIN_CTRL bit. Vendor keeps gain and LDCH exclusive: gain
  * refuses to enable while LDCH is on (checked in rkisp2_params_gain()), and
  * the LDCH handler, when it arrives, must refuse to enable while
  * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
  */
-#define RKISP2_GAIN_SUPPORTED	0U
+#define RKISP2_GAIN_SUPPORTED	RKISP2_GAIN_LSC
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -488,7 +496,13 @@ static void rkisp2_params_lsc(struct rkisp2_params *params,
 	unsigned int i, j, table_i;
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
-		rkisp2_param_clear_bits(params, ISP3X_LSC_CTRL, ISP3X_LSC_CTRL_EN);
+		/* Vendor isp_lsc_enable(): turning LSC off drops its gain bit. */
+		if (rkisp2_read(rkisp2, ISP3X_LSC_CTRL) & ISP3X_LSC_CTRL_EN) {
+			rkisp2_param_clear_bits(params, ISP3X_LSC_CTRL,
+						ISP3X_LSC_CTRL_EN);
+			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
+						RKISP2_GAIN_LSC);
+		}
 		return;
 	}
 
@@ -586,9 +600,8 @@ static void rkisp2_params_lsc(struct rkisp2_params *params,
 	/*
 	 * Vendor isp_lsc_config() sets the pre-read start mode whenever the
 	 * ISP is not a single device, which on RK3588 means unite. The other
-	 * ctrl bits have no ISP30 config field. Clearing gain bit 8 on LSC
-	 * disable (vendor isp_lsc_enable()) waits until the gain handler
-	 * accepts RKISP2_GAIN_LSC.
+	 * ctrl bits have no ISP30 config field. Disable (above) clears gain
+	 * bit 8 as vendor isp_lsc_enable() does.
 	 */
 	if (rkisp2_is_unite(rkisp2))
 		data |= ISP3X_LSC_PRE_RD_ST_MODE;
@@ -1297,6 +1310,34 @@ static void rkisp2_params_cgc(struct rkisp2_params *params,
 	}
 }
 
+/* CNR_CTRL exgain bypass and the CNR_EXGAIN "use the global gain" bit. */
+#define RKISP2_CNR_CTRL_EXGAIN_BYPASS	BIT(1)
+#define RKISP2_CNR_EXGAIN_GLOBAL	BIT(15)
+
+/*
+ * CNR on with ISP3X_GAIN_CTRL off: CNR has to use its own global gain. This
+ * is the tail of vendor __isp_isr_other_en(), which runs after
+ * isp_gain_enable() for every params buffer. Here it runs after the CNR and
+ * the gain handlers, the only two that change either enable bit, so the
+ * result does not depend on the block order in the buffer.
+ */
+static void rkisp2_params_cnr_gain_fallback(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 ctrl = rkisp2_read(rkisp2, ISP3X_CNR_CTRL);
+	u32 exgain;
+
+	if (!(ctrl & ISP3X_MODULE_EN) ||
+	    (rkisp2_read(rkisp2, ISP3X_GAIN_CTRL) & ISP3X_MODULE_EN))
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_CNR_CTRL,
+		     ctrl | RKISP2_CNR_CTRL_EXGAIN_BYPASS);
+	exgain = rkisp2_read(rkisp2, ISP3X_CNR_EXGAIN) & 0x3ff;
+	rkisp2_write(rkisp2, ISP3X_CNR_EXGAIN,
+		     exgain | RKISP2_CNR_EXGAIN_GLOBAL);
+}
+
 static void rkisp2_params_gain(struct rkisp2_params *params,
 			       union rkisp2_params_block block)
 {
@@ -1305,6 +1346,7 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, 0);
+		rkisp2_params_cnr_gain_fallback(params);
 		return;
 	}
 
@@ -1341,6 +1383,7 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 	 * so it is not written here.
 	 */
 	rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, ctrl);
+	rkisp2_params_cnr_gain_fallback(params);
 }
 
 /*
@@ -1751,6 +1794,85 @@ static void rkisp2_params_ynr(struct rkisp2_params *params,
 	if (!was_on)
 		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
 				      ISP3X_YNR_FST_FRAME);
+}
+
+/*
+ * CNR. Vendor isp_cnr_config() writes CTRL (keeping the enable bit), EXGAIN
+ * and the coefficients, isp_cnr_enable() sets the enable bit and, when the
+ * module was off, the first-frame bit in ISP_CTRL1. With gain off, CNR is
+ * then switched to its global gain (rkisp2_params_cnr_gain_fallback()).
+ * Disable clears only the enable bit.
+ */
+static void rkisp2_params_cnr(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_cnr *arg = block.cnr;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i;
+	bool was_on;
+	u32 val;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_CNR_CTRL,
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	was_on = rkisp2_read(rkisp2, ISP3X_CNR_CTRL) & ISP3X_MODULE_EN;
+
+	val = (arg->global_gain & 0x3ff) |
+	      (arg->global_gain_alpha & 0xf) << 12;
+	rkisp2_write(rkisp2, ISP3X_CNR_EXGAIN, val);
+	rkisp2_write(rkisp2, ISP3X_CNR_GAIN_PARA,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->gain_1sigma,
+					       arg->gain_offset,
+					       arg->gain_iso, 0));
+	rkisp2_write(rkisp2, ISP3X_CNR_GAIN_UV_PARA,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->gain_uvgain[0],
+					       arg->gain_uvgain[1], 0, 0));
+	rkisp2_write(rkisp2, ISP3X_CNR_LMED3, arg->lmed3_alpha);
+	rkisp2_write(rkisp2, ISP3X_CNR_LBF5_GAIN,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->lbf5_gain_c,
+					       arg->lbf5_gain_y, 0, 0));
+	rkisp2_write(rkisp2, ISP3X_CNR_LBF5_WEITD0_3,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->lbf5_weit_d[0],
+					       arg->lbf5_weit_d[1],
+					       arg->lbf5_weit_d[2],
+					       arg->lbf5_weit_d[3]));
+	rkisp2_write(rkisp2, ISP3X_CNR_LBF5_WEITD4, arg->lbf5_weit_d[4]);
+	rkisp2_write(rkisp2, ISP3X_CNR_HMED3, arg->hmed3_alpha);
+	rkisp2_write(rkisp2, ISP3X_CNR_HBF5,
+		     (u32)arg->hbf5_weit_src << 24 |
+		     (u32)arg->hbf5_min_wgt << 16 |
+		     arg->hbf5_sigma);
+	rkisp2_write(rkisp2, ISP3X_CNR_LBF3,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->lbf3_sigma,
+						arg->lbf5_weit_src));
+
+	/* 13 points: four per register, the last register has one. */
+	for (i = 0; i < RKISP2_CNR_SIGMA_Y_NUM / 4; i++)
+		rkisp2_write(rkisp2, ISP3X_CNR_SIGMA0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_4BYTE(arg->sigma_y[4 * i],
+						       arg->sigma_y[4 * i + 1],
+						       arg->sigma_y[4 * i + 2],
+						       arg->sigma_y[4 * i + 3]));
+	rkisp2_write(rkisp2, ISP3X_CNR_SIGMA0 + 4 * i, arg->sigma_y[4 * i]);
+
+	val = (arg->thumb_mix_cur_en & 0x1) << 4 |
+	      (arg->lq_bila_bypass & 0x1) << 3 |
+	      (arg->hq_bila_bypass & 0x1) << 2 |
+	      (arg->exgain_bypass & 0x1) << 1 |
+	      ISP3X_MODULE_EN;
+	rkisp2_write(rkisp2, ISP3X_CNR_CTRL, val);
+
+	if (!was_on)
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+				      ISP3X_CNR_FST_FRAME);
+
+	rkisp2_params_cnr_gain_fallback(params);
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,

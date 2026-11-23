@@ -243,6 +243,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_GIC: Green imbalance correction
  * @RKISP2_PARAMS_BLOCK_BAYNR: Bayer 2D noise reduction
  * @RKISP2_PARAMS_BLOCK_YNR: Luma noise reduction
+ * @RKISP2_PARAMS_BLOCK_CNR: Chroma noise reduction
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -268,6 +269,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_GIC,
 	RKISP2_PARAMS_BLOCK_BAYNR,
 	RKISP2_PARAMS_BLOCK_YNR,
+	RKISP2_PARAMS_BLOCK_CNR,
 };
 
 /**
@@ -852,8 +854,9 @@ struct rkisp2_params_cgc {
 
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
- * driver when any of these is set. The driver ignores a bit until the
- * consuming module has a handler, so today every bit is ignored.
+ * driver when any accepted bit is set. The driver ignores a bit until the
+ * consuming module is wired: LSC is accepted; Bayer 3DNR and HDR merge
+ * are still ignored.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)
@@ -1288,6 +1291,72 @@ struct rkisp2_params_ynr {
 	__u8 reserved[5];
 } __attribute__((aligned(8)));
 
+#define RKISP2_CNR_SIGMA_Y_NUM		13
+
+/**
+ * struct rkisp2_params_cnr - Chroma noise reduction (CNR)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_CNR`.
+ * Fields are those vendor isp_cnr_config() writes (isp3x_cnr_cfg).
+ *
+ * When ISP3X_GAIN_CTRL has no module enable (no GAIN block, a disabled
+ * one, or one whose consumers the driver ignores), CNR runs on its global
+ * gain: the driver sets the CNR exgain bypass bit and EXGAIN bit 15 and
+ * drops @global_gain_alpha, as vendor does. The gain handler applies the
+ * same rule when it turns gain off while CNR is on.
+ *
+ * Enabling the module from the disabled state also sets the CNR
+ * first-frame bit in ISP_CTRL1, cleared again at the next frame end.
+ *
+ * @header: The RkISP2 parameters block header
+ * @global_gain: Global gain, 10 bits
+ * @hbf5_sigma: 5x5 high bilateral filter sigma, 16 bits
+ * @lbf3_sigma: 3x3 low bilateral filter sigma, 16 bits
+ * @lbf5_weit_src: 5x5 low bilateral filter source weight, 16 bits
+ * @thumb_mix_cur_en: Thumbnail mix current frame enable, 1 bit
+ * @lq_bila_bypass: Low-quality bilateral bypass, 1 bit
+ * @hq_bila_bypass: High-quality bilateral bypass, 1 bit
+ * @exgain_bypass: External (GAIN block) gain bypass, 1 bit
+ * @global_gain_alpha: Global gain alpha, 4 bits
+ * @gain_1sigma: Gain 1 sigma, 8 bits
+ * @gain_offset: Gain offset, 8 bits
+ * @gain_iso: Gain ISO, 8 bits
+ * @gain_uvgain: UV gains 0 and 1, 8 bits each
+ * @lmed3_alpha: Low 3x3 median alpha, 8 bits
+ * @lbf5_gain_c: 5x5 low bilateral filter chroma gain, 8 bits
+ * @lbf5_gain_y: 5x5 low bilateral filter luma gain, 8 bits
+ * @lbf5_weit_d: 5x5 low bilateral filter distance weights 0 to 4, 8 bits
+ * @hmed3_alpha: High 3x3 median alpha, 8 bits
+ * @hbf5_weit_src: 5x5 high bilateral filter source weight, 8 bits
+ * @hbf5_min_wgt: 5x5 high bilateral filter minimum weight, 8 bits
+ * @sigma_y: Sigma curve, 8 bits each
+ */
+struct rkisp2_params_cnr {
+	struct v4l2_isp_params_block_header header;
+	__u16 global_gain;
+	__u16 hbf5_sigma;
+	__u16 lbf3_sigma;
+	__u16 lbf5_weit_src;
+	__u8 thumb_mix_cur_en;
+	__u8 lq_bila_bypass;
+	__u8 hq_bila_bypass;
+	__u8 exgain_bypass;
+	__u8 global_gain_alpha;
+	__u8 gain_1sigma;
+	__u8 gain_offset;
+	__u8 gain_iso;
+	__u8 gain_uvgain[2];
+	__u8 lmed3_alpha;
+	__u8 lbf5_gain_c;
+	__u8 lbf5_gain_y;
+	__u8 lbf5_weit_d[5];
+	__u8 hmed3_alpha;
+	__u8 hbf5_weit_src;
+	__u8 hbf5_min_wgt;
+	__u8 sigma_y[RKISP2_CNR_SIGMA_Y_NUM];
+	__u8 reserved[6];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1309,6 +1378,7 @@ struct rkisp2_params_ynr {
 	sizeof(struct rkisp2_params_dpcc)			+\
 	sizeof(struct rkisp2_params_gic)			+\
 	sizeof(struct rkisp2_params_baynr)			+\
-	sizeof(struct rkisp2_params_ynr))
+	sizeof(struct rkisp2_params_ynr)			+\
+	sizeof(struct rkisp2_params_cnr))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
