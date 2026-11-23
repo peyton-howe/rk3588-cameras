@@ -68,6 +68,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_dhaz *dhaz;
 	const struct rkisp2_params_3dlut *lut3d;
 	const struct rkisp2_params_rawawb *rawawb;
+	const struct rkisp2_params_ae_big *ae_big;
 	const __u8 *data;
 };
 
@@ -125,6 +126,8 @@ static void rkisp2_params_3dlut(struct rkisp2_params *params,
 				union rkisp2_params_block block);
 static void rkisp2_params_rawawb(struct rkisp2_params *params,
 				 union rkisp2_params_block block);
+static void rkisp2_params_ae_big(struct rkisp2_params *params,
+				 union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -171,6 +174,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DHAZ, dhaz, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(3DLUT, 3dlut, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAWB, rawawb, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE1, ae_big, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -204,6 +208,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(DHAZ, dhaz),
 	RKISP2_PARAMS_BLOCK_INFO(3DLUT, 3dlut),
 	RKISP2_PARAMS_BLOCK_INFO(RAWAWB, rawawb),
+	RKISP2_PARAMS_BLOCK_INFO(RAWAE1, ae_big),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -220,6 +225,7 @@ static_assert(sizeof(struct rkisp2_params_drc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_dhaz) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_3dlut) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_rawawb) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_ae_big) % 8 == 0);
 /* One 32-bit DMA word per 3D LUT sample. */
 static_assert(RKISP2_PARAMS_LUT3D_SIZE == RKISP2_3DLUT_SAMPLES * 4);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
@@ -2574,6 +2580,141 @@ static void rkisp2_params_rawawb(struct rkisp2_params *params,
 
 	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
 	params->meas_stats |= RKISP2_MEAS_RAWAWB;
+}
+
+/*
+ * One big AE engine: its register block, 3A interrupt and stats flag.
+ * Vendor numbers them rawae1 = RAWAE_BIG2 (3A CH1), rawae2 = RAWAE_BIG3
+ * (CH2) and rawae3 = RAWAE_BIG1 (3A RAWAE_BIG, own tap select).
+ */
+struct rkisp2_ae_big_engine {
+	u32 base;
+	u32 irq;
+	u32 meas;
+	bool rawae3;
+};
+
+static const struct rkisp2_ae_big_engine *
+rkisp2_params_ae_big_engine(unsigned int type)
+{
+	static const struct rkisp2_ae_big_engine rawae1 = {
+		ISP3X_RAWAE_BIG2_BASE, ISP2X_3A_RAWAE_CH1, RKISP2_MEAS_RAWAE1,
+		false,
+	};
+
+	switch (type) {
+	case RKISP2_PARAMS_BLOCK_RAWAE1:
+		return &rawae1;
+	default:
+		return NULL;
+	}
+}
+
+/*
+ * Big AE window: vendor isp_rawaebig_config() then isp_rawaebig_enable().
+ * Config keeps the CTRL enable bit and enable sets it, so ENABLE writes
+ * CTRL once with the enable set. The window, the cell size (which vendor
+ * derives from the core's own width) and the subwindows are per core in
+ * unite mode; vendor takes the core width as half the frame plus the
+ * 128-column overlap there.
+ */
+static void rkisp2_params_ae_big(struct rkisp2_params *params,
+				 union rkisp2_params_block block)
+{
+	static const u32 ae_wnd_num[] = { 1, 5, 15, 15 };
+	const struct rkisp2_params_ae_big *arg = block.ae_big;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	const struct rkisp2_ae_big_engine *eng;
+	u32 width, height, wnd, n, val, ctrl, h_offs, h_size, bh, bv;
+	unsigned int i, core;
+
+	eng = rkisp2_params_ae_big_engine(block.header->type);
+	if (!eng)
+		return;
+	ctrl = eng->base + ISP3X_RAWAE_BIG_CTRL;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ctrl,
+					ISP3X_RAWAE_BIG_EN |
+					RKISP2_MEAS_CTRL_DONE);
+		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, eng->irq);
+		params->meas_stats &= ~eng->meas;
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	wnd = min_t(u32, arg->wnd_num, ARRAY_SIZE(ae_wnd_num) - 1);
+	n = ae_wnd_num[wnd];
+
+	val = ISP3X_RAWAE_BIG_EN | ISP3X_RAWAE_BIG_WND0_NUM(wnd);
+	if (arg->subwin_en[0])
+		val |= ISP3X_RAWAE_BIG_WND1_EN;
+	if (arg->subwin_en[1])
+		val |= ISP3X_RAWAE_BIG_WND2_EN;
+	if (arg->subwin_en[2])
+		val |= ISP3X_RAWAE_BIG_WND3_EN;
+	if (arg->subwin_en[3])
+		val |= ISP3X_RAWAE_BIG_WND4_EN;
+	rkisp2_write(rkisp2, ctrl, val);
+
+	width = rkisp2->resizer_devs[0].sink_size.width;
+	height = rkisp2->resizer_devs[0].sink_size.height;
+	if (rkisp2_is_unite(rkisp2))
+		width = width / 2 + RKISP2_UNITE_EXTEND_PIXEL;
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		rkisp2_params_meas_window(rkisp2, core, &arg->meas_window,
+					  &h_offs, &h_size);
+		rkisp2_write_core(rkisp2, core,
+				  eng->base + ISP3X_RAWAE_BIG_OFFSET,
+				  RKISP2_CIF_ISP_PACK_2SHORT(h_offs,
+							     arg->meas_window.v_offs));
+
+		bh = h_size / n;
+		if (bh * n + h_offs + 1 > width)
+			bh -= 1;
+		bv = arg->meas_window.v_size / n;
+		if (bv * n + arg->meas_window.v_offs + 2 > height)
+			bv -= 1;
+		if (bv % 2)
+			bv -= 1;
+		rkisp2_write_core(rkisp2, core,
+				  eng->base + ISP3X_RAWAE_BIG_BLK_SIZE,
+				  RKISP2_CIF_ISP_PACK_2SHORT(bh, bv));
+
+		for (i = 0; i < RKISP2_AE_BIG_SUBWIN_NUM; i++) {
+			const struct rkisp2_isp_window *win = &arg->subwin[i];
+
+			rkisp2_params_meas_window(rkisp2, core, win,
+						  &h_offs, &h_size);
+			rkisp2_write_core(rkisp2, core,
+					  eng->base +
+					  ISP3X_RAWAE_BIG_WND1_OFFSET + 8 * i,
+					  RKISP2_CIF_ISP_PACK_2SHORT(h_offs,
+								     win->v_offs));
+			rkisp2_write_core(rkisp2, core,
+					  eng->base +
+					  ISP3X_RAWAE_BIG_WND1_SIZE + 8 * i,
+					  RKISP2_CIF_ISP_PACK_2SHORT(h_offs + h_size,
+								     win->v_offs +
+								     win->v_size));
+		}
+	}
+
+	val = rkisp2_read(rkisp2, ISP3X_VI_ISP_PATH);
+	if (eng->rawae3) {
+		val &= ~ISP3X_RAWAE3_SEL(3);
+		val |= ISP3X_RAWAE3_SEL(arg->rawae_sel);
+	} else {
+		val &= ~ISP3X_RAWAE012_SEL(3);
+		val |= ISP3X_RAWAE012_SEL(arg->rawae_sel);
+	}
+	rkisp2_write(rkisp2, ISP3X_VI_ISP_PATH, val);
+
+	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, eng->irq);
+	params->meas_stats |= eng->meas;
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,

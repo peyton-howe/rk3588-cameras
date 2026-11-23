@@ -17,6 +17,12 @@
 
 #define RKISP2_STATS_DEV_NAME	RKISP2_DRIVER_NAME "_stats"
 
+/*
+ * Measure-done flag, bit 31 of the measurement engines' CTRL registers
+ * (vendor ISP3X_3A_MEAS_DONE). Writing the read value back clears it.
+ */
+#define RKISP2_STATS_MEAS_DONE	BIT(31)
+
 #define RKISP2_STATS_BLOCK_INFO(block, data) \
 	[RKISP2_STATS_BLOCK_ ## block] = { \
 		.size = sizeof(struct rkisp2_stats_ ## data), \
@@ -32,6 +38,7 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(AWB, awb),
 	RKISP2_STATS_BLOCK_INFO(BLS, bls),
 	RKISP2_STATS_BLOCK_INFO(RAWAWB, rawawb),
+	RKISP2_STATS_BLOCK_INFO(RAWAE1, ae_big),
 };
 
 /*
@@ -45,6 +52,7 @@ union rkisp2_stats_block {
 	struct rkisp2_stats_awb awb;
 	struct rkisp2_stats_bls bls;
 	struct rkisp2_stats_rawawb rawawb;
+	struct rkisp2_stats_ae_big ae_big;
 };
 
 #define rkisp2_init_stats_block(rkisp2, buf, type)			\
@@ -517,6 +525,121 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 }
 
 /*
+ * One big AE engine's results, the registers vendor
+ * rkisp_stats_get_rawaebig_meas_reg() reads: four subwindow sums per color
+ * and 225 reads of the mean port (G 12 bits, B and R 10 bits). Called with
+ * the measure-done bit set on every core. In unite mode the subwindow sums
+ * add up and the grid cells are averaged from their two half cells (as for
+ * AE lite); entries past the n x n grid are left 0.
+ */
+static void rkisp2_stats_ae_big_read(struct rkisp2_device *rkisp2, u32 base,
+				     struct rkisp2_stats_ae_big *ae)
+{
+	static const u8 ae_wnd_num[] = { 1, 5, 15, 15 };
+	struct v4l2_isp_block_header header = ae->header;
+	unsigned int i, core, n, dst;
+	bool unite = rkisp2_is_unite(rkisp2);
+	u32 val;
+
+	memset(ae, 0, sizeof(*ae));
+	ae->header = header;
+
+	/* The grid the engine runs, from its CTRL (bits 2:1). */
+	n = ae_wnd_num[(rkisp2_read_core(rkisp2, 0,
+					 base + ISP3X_RAWAE_BIG_CTRL) >> 1) & 3];
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		for (i = 0; i < RKISP2_AE_BIG_SUBWIN_NUM; i++) {
+			ae->sumr[i] += rkisp2_read_core(rkisp2, core,
+				base + ISP3X_RAWAE_BIG_WND1_SUMR + 4 * i);
+			ae->sumg[i] += rkisp2_read_core(rkisp2, core,
+				base + ISP3X_RAWAE_BIG_WND1_SUMG + 4 * i);
+			ae->sumb[i] += rkisp2_read_core(rkisp2, core,
+				base + ISP3X_RAWAE_BIG_WND1_SUMB + 4 * i);
+		}
+
+		for (i = 0; i < RKISP2_ISP_AE_MEAN_MAX_BIG; i++) {
+			val = rkisp2_read_core(rkisp2, core,
+					base + ISP3X_RAWAE_BIG_RO_MEAN_BASE_ADDR);
+			if (!unite) {
+				dst = i;
+			} else if (i < n * n) {
+				dst = (i / n) * n +
+				      rkisp2_unite_col(core, i % n, n);
+			} else {
+				continue;
+			}
+			/* Two half cells of at most 12 bits fit in 16 bits. */
+			ae->mean_g[dst] += val & 0xfff;
+			ae->mean_b[dst] += (val >> 12) & 0x3ff;
+			ae->mean_r[dst] += (val >> 22) & 0x3ff;
+		}
+	}
+
+	if (unite) {
+		for (i = 0; i < n * n; i++) {
+			ae->mean_r[i] /= 2;
+			ae->mean_g[i] /= 2;
+			ae->mean_b[i] /= 2;
+		}
+	}
+	ae->done = 1;
+}
+
+/*
+ * The big AE engines a params block enabled. Vendor reads rawae1 on 3A
+ * CH1, rawae2 on CH2 and rawae3 on RAWAE_BIG, each only with its
+ * measure-done bit set, and clears that bit by writing CTRL back.
+ */
+static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
+				    struct v4l2_isp_buffer *pbuf)
+{
+	static const struct {
+		u32 type;
+		u32 base;
+		u32 irq;
+		u32 meas;
+	} engines[] = {
+		{ RKISP2_STATS_BLOCK_RAWAE1, ISP3X_RAWAE_BIG2_BASE,
+		  ISP2X_3A_RAWAE_CH1, RKISP2_MEAS_RAWAE1 },
+	};
+	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	union rkisp2_stats_block *block;
+	unsigned int e, core;
+	u32 ctrl[2], done;
+
+	for (e = 0; e < ARRAY_SIZE(engines); e++) {
+		u32 reg = engines[e].base + ISP3X_RAWAE_BIG_CTRL;
+
+		if (!(rkisp2->params.meas_stats & engines[e].meas))
+			continue;
+
+		block = rkisp2_init_stats_block(rkisp2, pbuf, engines[e].type);
+		if (IS_ERR(block))
+			continue;
+		block->ae_big.done = 0;
+
+		if (!(status & engines[e].irq))
+			continue;
+		stats->icr |= engines[e].irq;
+
+		done = RKISP2_STATS_MEAS_DONE;
+		for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+			ctrl[core] = rkisp2_read_core(rkisp2, core, reg);
+			done &= ctrl[core];
+		}
+		if (!done)
+			continue;
+
+		rkisp2_stats_ae_big_read(rkisp2, engines[e].base,
+					 &block->ae_big);
+
+		for (core = 0; core < rkisp2_num_cores(rkisp2); core++)
+			rkisp2_write_core(rkisp2, core, reg, ctrl[core]);
+	}
+}
+
+/*
  * BLS measured values, as vendor rkisp_stats_get_bls_stats(): read the four
  * measured registers and name them by color from the sink Bayer pattern.
  * Only valid while the BLS block runs in measured mode.
@@ -626,6 +749,8 @@ static void rkisp2_stats_send_measurement_3a(struct rkisp2_stats *stats, u32 sta
 	rkisp2_stats_get_hist(stats, status, cur_stat_buf);
 
 	rkisp2_stats_get_rawawb(stats, status, cur_stat_buf);
+
+	rkisp2_stats_get_ae_big(stats, status, cur_stat_buf);
 
 	rkisp2_stats_get_bls(stats, cur_stat_buf);
 

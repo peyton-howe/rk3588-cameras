@@ -33,6 +33,11 @@ struct rkisp2_debug_register {
 /* An ISP3X_<name> register, printed without the prefix. */
 #define RKISP2_DEBUG_REG3X(name)	{ ISP3X_##name, 0, #name }
 
+/* Register reg of big AE block n (ISP3X_RAWAE_BIG<n>_BASE), "RAWAE_BIG<n>_<reg>". */
+#define RKISP2_DEBUG_AEBIG(n, reg) \
+	{ ISP3X_RAWAE_BIG##n##_BASE + ISP3X_RAWAE_BIG_##reg, 0, \
+	  "RAWAE_BIG" #n "_" #reg }
+
 /* Keep this up-to-date when adding new registers. */
 #define RKISP2_MAX_REG_LENGTH		24
 
@@ -272,6 +277,14 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW0_OFFS),
 		RKISP2_DEBUG_REG3X(RAWAWB_EXC_WP_REGION0_XU),
 		RKISP2_DEBUG_REG3X(RAWAWB_WP_NUM_NOR_0),
+		/* Big AE windows: rawae1 is BIG2 */
+		RKISP2_DEBUG_AEBIG(2, CTRL),
+		RKISP2_DEBUG_AEBIG(2, BLK_SIZE),
+		RKISP2_DEBUG_AEBIG(2, OFFSET),
+		RKISP2_DEBUG_AEBIG(2, WND1_SIZE),
+		RKISP2_DEBUG_AEBIG(2, WND1_OFFSET),
+		RKISP2_DEBUG_AEBIG(2, WND4_SIZE),
+		RKISP2_DEBUG_AEBIG(2, WND1_SUMG),
 		{ /* Sentinel */ },
 	};
 	struct rkisp2_device *rkisp2 = m->private;

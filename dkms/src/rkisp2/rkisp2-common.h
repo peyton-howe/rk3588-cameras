@@ -385,6 +385,7 @@ struct rkisp2_params_lut3d_buf {
  * blocks gets the same stats buffer as before.
  */
 #define RKISP2_MEAS_RAWAWB		BIT(0)
+#define RKISP2_MEAS_RAWAE1		BIT(1)
 
 /*
  * struct rkisp2_params - ISP input parameters device

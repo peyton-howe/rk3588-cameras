@@ -109,6 +109,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_AWB: Auto white balance counts
  * @RKISP2_STATS_BLOCK_BLS: Black level measured values
  * @RKISP2_STATS_BLOCK_RAWAWB: Full ISP30 AWB white-point sums
+ * @RKISP2_STATS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -119,6 +120,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AWB,
 	RKISP2_STATS_BLOCK_BLS,
 	RKISP2_STATS_BLOCK_RAWAWB,
+	RKISP2_STATS_BLOCK_RAWAE1,
 };
 
 /**
@@ -271,12 +273,47 @@ struct rkisp2_stats_rawawb {
 	__u8 reserved[3];
 };
 
+#define RKISP2_AE_BIG_SUBWIN_NUM	4
+
+/**
+ * struct rkisp2_stats_ae_big - big auto exposure window statistics
+ *
+ * @header: block header (type = RKISP2_STATS_BLOCK_RAWAE1, RAWAE2 or RAWAE3)
+ * @sumr: R sum of each of the four subwindows (RAWAE_BIG_WNDn_SUMR)
+ * @sumg: G sum of each subwindow
+ * @sumb: B sum of each subwindow
+ * @mean_r: Mean R of each grid cell, 10 bits
+ * @mean_g: Mean G of each grid cell, 12 bits
+ * @mean_b: Mean B of each grid cell, 10 bits
+ * @done: Nonzero when the measurement of this frame was read
+ * @reserved: padding
+ *
+ * What vendor rkisp_stats_get_rawaebig_meas_reg() reads. The grid is the
+ * one the params block's @wnd_num selects (1x1, 5x5 or 15x15), row-major
+ * in the first n * n entries. In dual-ISP mode the subwindow sums are the
+ * sum of the two cores and each grid cell is the mean of the two half
+ * cells that make it up (as for AE lite); entries past n * n are 0 then.
+ * Present only while a params block of the same engine has it enabled.
+ */
+struct rkisp2_stats_ae_big {
+	struct v4l2_isp_block_header header;
+	__u32 sumr[RKISP2_AE_BIG_SUBWIN_NUM];
+	__u32 sumg[RKISP2_AE_BIG_SUBWIN_NUM];
+	__u32 sumb[RKISP2_AE_BIG_SUBWIN_NUM];
+	__u16 mean_r[RKISP2_ISP_AE_MEAN_MAX_BIG];
+	__u16 mean_g[RKISP2_ISP_AE_MEAN_MAX_BIG];
+	__u16 mean_b[RKISP2_ISP_AE_MEAN_MAX_BIG];
+	__u8 done;
+	__u8 reserved;
+};
+
 #define RKISP2_STATS_MAX_SIZE					\
 	(sizeof(struct rkisp2_stats_ae_lite)			+\
 	sizeof(struct rkisp2_stats_hist) * 4			+\
 	sizeof(struct rkisp2_stats_awb)				+\
 	sizeof(struct rkisp2_stats_bls)				+\
-	sizeof(struct rkisp2_stats_rawawb))
+	sizeof(struct rkisp2_stats_rawawb)			+\
+	sizeof(struct rkisp2_stats_ae_big))
 
 /*---------- Parameters ------------*/
 
@@ -312,6 +349,7 @@ struct rkisp2_stats_rawawb {
  * @RKISP2_PARAMS_BLOCK_DHAZ: Dehaze and contrast enhancement
  * @RKISP2_PARAMS_BLOCK_3DLUT: 3D color lookup table
  * @RKISP2_PARAMS_BLOCK_RAWAWB: Full ISP30 AWB measurement
+ * @RKISP2_PARAMS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -343,6 +381,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_DHAZ,
 	RKISP2_PARAMS_BLOCK_3DLUT,
 	RKISP2_PARAMS_BLOCK_RAWAWB,
+	RKISP2_PARAMS_BLOCK_RAWAE1,
 };
 
 /**
@@ -1933,6 +1972,47 @@ struct rkisp2_params_rawawb {
 	__u8 reserved[7];
 } __attribute__((aligned(8)));
 
+/**
+ * struct rkisp2_params_ae_big - one big auto exposure window
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_RAWAE1`. The registers vendor
+ * isp_rawaebig_config() writes (field list from isp2x_rawaebig_meas_cfg).
+ * Vendor's rawae1 is the RAWAE_BIG2 register block and measures on 3A
+ * interrupt CH1. AE lite (RKISP2_PARAMS_BLOCK_AE_LITE) stays window 0.
+ * Results are in the stats block of the same name.
+ *
+ * The driver divides @meas_window by the grid size and programs the cell
+ * size, shrinking it as vendor does so the grid stays inside the frame
+ * (one column less when it would touch the right edge, one row less when
+ * it would reach the last two lines, and an even number of rows).
+ * Subwindows are programmed as start and end (offset + size) like vendor.
+ *
+ * @rawae_sel shares VI_ISP_PATH RAWAE012_SEL with AE lite: the last block
+ * applied sets it for both.
+ *
+ * Disable clears RAWAE_BIG_CTRL bit 0 and leaves the rest.
+ *
+ * @header: The RkISP2 parameters block header
+ * @rawae_sel: Tap the engine measures, 2 bits (VI_ISP_PATH)
+ * @wnd_num: Grid: 0 for 1x1, 1 for 5x5, 2 or 3 for 15x15 (larger values are
+ *	     taken as 3, as vendor does)
+ * @subwin_en: Enable of each of the four subwindows
+ * @meas_window: Grid window, frame coordinates, 16 bits each. Split per
+ *		 core in unite mode.
+ * @subwin: The four subwindows, frame coordinates, 16 bits each (offset +
+ *	    size is written). Split per core in unite mode.
+ * @reserved: padding
+ */
+struct rkisp2_params_ae_big {
+	struct v4l2_isp_params_block_header header;
+	__u8 rawae_sel;
+	__u8 wnd_num;
+	__u8 subwin_en[RKISP2_AE_BIG_SUBWIN_NUM];
+	struct rkisp2_isp_window meas_window;
+	struct rkisp2_isp_window subwin[RKISP2_AE_BIG_SUBWIN_NUM];
+	__u8 reserved[2];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1960,6 +2040,7 @@ struct rkisp2_params_rawawb {
 	sizeof(struct rkisp2_params_drc)			+\
 	sizeof(struct rkisp2_params_dhaz)			+\
 	sizeof(struct rkisp2_params_3dlut)			+\
-	sizeof(struct rkisp2_params_rawawb))
+	sizeof(struct rkisp2_params_rawawb)			+\
+	sizeof(struct rkisp2_params_ae_big))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
