@@ -241,6 +241,11 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(DHAZ_GAIN_LUT8),
 		RKISP2_DEBUG_REG3X(DHAZ_ADT_WR0),
 		RKISP2_DEBUG_REG3X(DHAZ_HIST_WR0),
+		/* 3D LUT (CTRL bit 0 enable, UPDATE bit 0, table by DMA) */
+		RKISP2_DEBUG_REG3X(3DLUT_CTRL),
+		RKISP2_DEBUG_REG3X(3DLUT_UPDATE),
+		RKISP2_DEBUG_REG3X(MI_LUT_3D_RD_BASE),
+		RKISP2_DEBUG_REG3X(MI_LUT_3D_RD_WSIZE),
 		{ /* Sentinel */ },
 	};
 	struct rkisp2_device *rkisp2 = m->private;

@@ -366,6 +366,17 @@ struct rkisp2_stats {
 	unsigned int awb_window_offset;
 };
 
+/* A 3D LUT table buffer (see rkisp2_params_3dlut()). */
+struct rkisp2_params_lut3d_buf {
+	void *vaddr;
+	dma_addr_t dma;
+};
+
+/* Two buffers so a new table is never written while the ISP reads one. */
+#define RKISP2_PARAMS_LUT3D_BUFS	2
+/* One 32-bit word per grid point (vendor ISP3X_3DLUT_BUF_SIZE). */
+#define RKISP2_PARAMS_LUT3D_SIZE	(9 * 9 * 9 * 4)
+
 /*
  * struct rkisp2_params - ISP input parameters device
  *
@@ -375,6 +386,8 @@ struct rkisp2_stats {
  * @params:			queue of rkisp2_buffer
  * @raw_type:			the bayer pattern on the isp video sink pad
  * @quantization:		source pad range at stream start, overridable by CGC
+ * @lut3d:			3D LUT DMA buffers (NULL vaddr if allocation failed)
+ * @lut3d_idx:			the 3D LUT buffer the next 3DLUT block fills
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -390,6 +403,9 @@ struct rkisp2_params {
 	 * block. CPROC and image effects read it.
 	 */
 	enum v4l2_quantization quantization;
+
+	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
+	unsigned int lut3d_idx;
 };
 
 /*

@@ -8,6 +8,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/build_bug.h>
+#include <linux/dma-mapping.h>
 #include <linux/math.h>
 #include <linux/string.h>
 
@@ -65,6 +66,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_sharp *sharp;
 	const struct rkisp2_params_drc *drc;
 	const struct rkisp2_params_dhaz *dhaz;
+	const struct rkisp2_params_3dlut *lut3d;
 	const __u8 *data;
 };
 
@@ -118,6 +120,8 @@ static void rkisp2_params_drc(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_dhaz(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
+static void rkisp2_params_3dlut(struct rkisp2_params *params,
+				union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -162,6 +166,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(SHARP, sharp, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DRC, drc, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DHAZ, dhaz, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(3DLUT, 3dlut, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -193,6 +198,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(SHARP, sharp),
 	RKISP2_PARAMS_BLOCK_INFO(DRC, drc),
 	RKISP2_PARAMS_BLOCK_INFO(DHAZ, dhaz),
+	RKISP2_PARAMS_BLOCK_INFO(3DLUT, 3dlut),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -207,6 +213,9 @@ static_assert(sizeof(struct rkisp2_params_cnr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_sharp) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_drc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_dhaz) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_3dlut) % 8 == 0);
+/* One 32-bit DMA word per 3D LUT sample. */
+static_assert(RKISP2_PARAMS_LUT3D_SIZE == RKISP2_3DLUT_SAMPLES * 4);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -234,7 +243,7 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
  */
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
-				 RKISP2_GAIN_DHAZ)
+				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT)
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -2174,6 +2183,64 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 				      ISP3X_DHAZ_FST_FRAME);
 }
 
+/*
+ * 3D LUT. Vendor isp_3dlut_config() packs the samples into the next of two
+ * DMA buffers (blue in bits 9:0, green in 21:10, red in 31:22), points
+ * MI_LUT_3D_RD_BASE at it with the size in words, and keeps only the
+ * 3DLUT_CTRL enable bit, setting the update bit when the module is on;
+ * isp_3dlut_enable() sets the enable and update bits, or on disable (when
+ * on) clears both and the 3D LUT bit of ISP3X_GAIN_CTRL. The end state of
+ * enable is CTRL = enable, UPDATE bit 0 set, which is written here.
+ *
+ * Vendor has one buffer pair per core with the same contents. Both cores
+ * read the same buffer here (rkisp2_write() mirrors the base), which is the
+ * same table.
+ */
+static void rkisp2_params_3dlut(struct rkisp2_params *params,
+				union rkisp2_params_block block)
+{
+	const struct rkisp2_params_3dlut *arg = block.lut3d;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_params_lut3d_buf *buf;
+	unsigned int i;
+	u32 *data;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		if (rkisp2_read(rkisp2, ISP3X_3DLUT_CTRL) & ISP3X_3DLUT_EN) {
+			rkisp2_param_clear_bits(params, ISP3X_3DLUT_CTRL,
+						ISP3X_3DLUT_EN);
+			rkisp2_param_clear_bits(params, ISP3X_3DLUT_UPDATE,
+						BIT(0));
+			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
+						RKISP2_GAIN_3DLUT);
+		}
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	buf = &params->lut3d[params->lut3d_idx];
+	if (!buf->vaddr) {
+		dev_warn_ratelimited(rkisp2->dev, "3dlut: no LUT buffer\n");
+		return;
+	}
+	params->lut3d_idx = (params->lut3d_idx + 1) % RKISP2_PARAMS_LUT3D_BUFS;
+
+	data = buf->vaddr;
+	for (i = 0; i < RKISP2_3DLUT_SAMPLES; i++)
+		data[i] = (arg->lut[i].b & 0x3ff) |
+			  (arg->lut[i].g & 0xfff) << 10 |
+			  (u32)(arg->lut[i].r & 0x3ff) << 22;
+
+	/* Coherent memory: writel() orders the table before the base write. */
+	rkisp2_write(rkisp2, ISP3X_MI_LUT_3D_RD_BASE, buf->dma);
+	rkisp2_write(rkisp2, ISP3X_MI_LUT_3D_RD_WSIZE, RKISP2_3DLUT_SAMPLES);
+
+	rkisp2_write(rkisp2, ISP3X_3DLUT_CTRL, ISP3X_3DLUT_EN);
+	rkisp2_param_set_bits(params, ISP3X_3DLUT_UPDATE, BIT(0));
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -2512,10 +2579,27 @@ int rkisp2_params_register(struct rkisp2_device *rkisp2)
 	struct rkisp2_params *params = &rkisp2->params;
 	struct rkisp2_vdev_node *node = &params->vnode;
 	struct video_device *vdev = &node->vdev;
+	unsigned int i;
 	int ret;
 
 	params->rkisp2 = rkisp2;
 	params->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+
+	/*
+	 * 3D LUT tables, filled from the 3DLUT block in the params ISR path,
+	 * so they are allocated here rather than when the block arrives.
+	 * Device-managed: they live as long as the ISP device. Without them
+	 * the 3DLUT block is ignored; nothing else depends on them.
+	 */
+	for (i = 0; i < RKISP2_PARAMS_LUT3D_BUFS; i++) {
+		params->lut3d[i].vaddr =
+			dmam_alloc_coherent(rkisp2->dev, RKISP2_PARAMS_LUT3D_SIZE,
+					    &params->lut3d[i].dma, GFP_KERNEL);
+		if (!params->lut3d[i].vaddr)
+			dev_warn(rkisp2->dev, "no 3D LUT buffer %u\n", i);
+	}
+	params->lut3d_idx = 0;
+
 	mutex_init(&node->vlock);
 	INIT_LIST_HEAD(&params->params);
 	spin_lock_init(&params->buf_lock);

@@ -247,6 +247,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_SHARP: Sharpening
  * @RKISP2_PARAMS_BLOCK_DRC: Dynamic range compression (tone mapping)
  * @RKISP2_PARAMS_BLOCK_DHAZ: Dehaze and contrast enhancement
+ * @RKISP2_PARAMS_BLOCK_3DLUT: 3D color lookup table
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -276,6 +277,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_SHARP,
 	RKISP2_PARAMS_BLOCK_DRC,
 	RKISP2_PARAMS_BLOCK_DHAZ,
+	RKISP2_PARAMS_BLOCK_3DLUT,
 };
 
 /**
@@ -861,8 +863,8 @@ struct rkisp2_params_cgc {
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
  * driver when any accepted bit is set. The driver ignores a bit until the
- * consuming module is wired: LSC, DRC and dehaze are accepted; Bayer
- * 3DNR and HDR merge are still ignored.
+ * consuming module is wired: LSC, DRC, dehaze and the 3D LUT are
+ * accepted; Bayer 3DNR and HDR merge are still ignored.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)
@@ -1609,6 +1611,50 @@ struct rkisp2_params_dhaz {
 	__u8 reserved[1];
 } __attribute__((aligned(8)));
 
+/* 9 x 9 x 9 grid points */
+#define RKISP2_3DLUT_GRID		9
+#define RKISP2_3DLUT_SAMPLES		(RKISP2_3DLUT_GRID * RKISP2_3DLUT_GRID * \
+					 RKISP2_3DLUT_GRID)
+
+/**
+ * struct rkisp2_params_3dlut_sample - Output color of one 3D LUT grid point
+ *
+ * @r: Red, 10 bits
+ * @g: Green, 12 bits
+ * @b: Blue, 10 bits
+ */
+struct rkisp2_params_3dlut_sample {
+	__u16 r;
+	__u16 g;
+	__u16 b;
+};
+
+/**
+ * struct rkisp2_params_3dlut - 3D color lookup table
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_3DLUT`.
+ * The 729 samples are part of the block (no pointer, no file descriptor).
+ * Grid point (r, g, b), each 0..8, is @lut[b * 81 + g * 9 + r]: red is the
+ * fastest index, as in rkaiq's identity table. An identity cube has
+ * r = (ri << 7) - (ri >> 3), g = (gi << 9) - (gi >> 3) and
+ * b = (bi << 7) - (bi >> 3) at grid point (ri, gi, bi).
+ *
+ * ISP30 reads the table by DMA (vendor isp_3dlut_config()), so the driver
+ * copies the samples into one of two driver-owned buffers, alternating, and
+ * points MI_LUT_3D_RD_BASE at it. In unite mode both cores read the same
+ * buffer. Enable sets the 3DLUT_CTRL enable and the update bit. Disable
+ * clears both and RKISP2_GAIN_3DLUT in ISP3X_GAIN_CTRL, as vendor
+ * isp_3dlut_enable() does.
+ *
+ * @header: The RkISP2 parameters block header
+ * @lut: The table, RKISP2_3DLUT_SAMPLES entries
+ */
+struct rkisp2_params_3dlut {
+	struct v4l2_isp_params_block_header header;
+	struct rkisp2_params_3dlut_sample lut[RKISP2_3DLUT_SAMPLES];
+	__u8 reserved[2];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1634,6 +1680,7 @@ struct rkisp2_params_dhaz {
 	sizeof(struct rkisp2_params_cnr)			+\
 	sizeof(struct rkisp2_params_sharp)			+\
 	sizeof(struct rkisp2_params_drc)			+\
-	sizeof(struct rkisp2_params_dhaz))
+	sizeof(struct rkisp2_params_dhaz)			+\
+	sizeof(struct rkisp2_params_3dlut))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
