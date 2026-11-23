@@ -3024,6 +3024,13 @@ void rkisp2_params_isr(struct rkisp2_params *params)
 	struct rkisp2_params_buffer *buf;
 	u32 fst;
 
+	/*
+	 * The frame that just ended ran with the engines enabled so far. The
+	 * stats ISR runs after this one and must emit their blocks, not those
+	 * of the params applied below for the next frame.
+	 */
+	params->meas_stats_frame = params->meas_stats;
+
 	fst = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL1) &
 	      RKISP2_PARAMS_FST_FRAME_BITS;
 	if (fst)
@@ -3062,6 +3069,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	params->quantization = mp_src_frm->quantization;
 	/* Phase 3 stats blocks appear again once a block enables them. */
 	params->meas_stats = 0;
+	params->meas_stats_frame = 0;
 	params->afaemode = false;
 
 	rkisp2_resizer_pre_configure(rkisp2, sink_frm, mp_src_frm, sp_src_frm);

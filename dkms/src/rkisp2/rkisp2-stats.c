@@ -468,7 +468,7 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 	awb = &block->awb;
 
 	/* The full AWB block, only while RKISP2_PARAMS_BLOCK_RAWAWB owns it. */
-	if (rkisp2->params.meas_stats & RKISP2_MEAS_RAWAWB) {
+	if (rkisp2->params.meas_stats_frame & RKISP2_MEAS_RAWAWB) {
 		block = rkisp2_init_stats_block(rkisp2, pbuf,
 						RKISP2_STATS_BLOCK_RAWAWB);
 		if (!IS_ERR(block))
@@ -619,7 +619,7 @@ static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
 	for (e = 0; e < ARRAY_SIZE(engines); e++) {
 		u32 reg = engines[e].base + ISP3X_RAWAE_BIG_CTRL;
 
-		if (!(rkisp2->params.meas_stats & engines[e].meas))
+		if (!(rkisp2->params.meas_stats_frame & engines[e].meas))
 			continue;
 
 		block = rkisp2_init_stats_block(rkisp2, pbuf, engines[e].type);
@@ -704,7 +704,7 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 	unsigned int core;
 	u32 ctrl[2], done;
 
-	if (!(rkisp2->params.meas_stats & RKISP2_MEAS_RAWAF))
+	if (!(rkisp2->params.meas_stats_frame & RKISP2_MEAS_RAWAF))
 		return;
 
 	block = rkisp2_init_stats_block(rkisp2, pbuf, RKISP2_STATS_BLOCK_RAWAF);
