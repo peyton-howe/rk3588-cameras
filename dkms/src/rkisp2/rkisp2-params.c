@@ -1341,6 +1341,13 @@ static void rkisp2_params_cgc(struct rkisp2_params *params,
 /* CNR_CTRL exgain bypass and the CNR_EXGAIN "use the global gain" bit. */
 #define RKISP2_CNR_CTRL_EXGAIN_BYPASS	BIT(1)
 #define RKISP2_CNR_EXGAIN_GLOBAL	BIT(15)
+/*
+ * CNR_CTRL bit 31 reads back set while CNR runs (RK3588), a hardware status
+ * bit the driver never writes (see RKISP2_BAYNR_CTRL_STATUS). Vendor
+ * modifies its software copy of CNR_CTRL, which never holds it, so a
+ * read-modify-write of the hardware register drops it.
+ */
+#define RKISP2_CNR_CTRL_STATUS		BIT(31)
 
 /*
  * CNR on with ISP3X_GAIN_CTRL off: CNR has to use its own global gain. This
@@ -1360,7 +1367,8 @@ static void rkisp2_params_cnr_gain_fallback(struct rkisp2_params *params)
 		return;
 
 	rkisp2_write(rkisp2, ISP3X_CNR_CTRL,
-		     ctrl | RKISP2_CNR_CTRL_EXGAIN_BYPASS);
+		     (ctrl & ~RKISP2_CNR_CTRL_STATUS) |
+		     RKISP2_CNR_CTRL_EXGAIN_BYPASS);
 	exgain = rkisp2_read(rkisp2, ISP3X_CNR_EXGAIN) & 0x3ff;
 	rkisp2_write(rkisp2, ISP3X_CNR_EXGAIN,
 		     exgain | RKISP2_CNR_EXGAIN_GLOBAL);
@@ -1855,7 +1863,7 @@ static void rkisp2_params_cnr(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP3X_CNR_CTRL,
-					ISP3X_MODULE_EN);
+					ISP3X_MODULE_EN | RKISP2_CNR_CTRL_STATUS);
 		return;
 	}
 
