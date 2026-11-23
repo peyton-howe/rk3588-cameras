@@ -31,6 +31,7 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(HIST_BIG2, hist),
 	RKISP2_STATS_BLOCK_INFO(AWB, awb),
 	RKISP2_STATS_BLOCK_INFO(BLS, bls),
+	RKISP2_STATS_BLOCK_INFO(RAWAWB, rawawb),
 };
 
 /*
@@ -43,6 +44,7 @@ union rkisp2_stats_block {
 	struct rkisp2_stats_hist hist;
 	struct rkisp2_stats_awb awb;
 	struct rkisp2_stats_bls bls;
+	struct rkisp2_stats_rawawb rawawb;
 };
 
 #define rkisp2_init_stats_block(rkisp2, buf, type)			\
@@ -361,6 +363,79 @@ static void rkisp2_stats_get_hist(struct rkisp2_stats *stats,
 
 }
 
+/*
+ * Full ISP30 AWB sums, the registers of vendor
+ * rkisp_stats_get_rawawb_meas_reg() other than the block RAM. Called with
+ * the measure-done bit set on every core, before it is cleared. Each core
+ * measured its half of the windows, so the cores' values add up.
+ */
+static void rkisp2_stats_rawawb_sums(struct rkisp2_device *rkisp2,
+				     struct rkisp2_stats_rawawb *awb)
+{
+	struct v4l2_isp_block_header header = awb->header;
+	unsigned int i, core;
+	u32 val;
+
+	memset(awb, 0, sizeof(*awb));
+	awb->header = header;
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		for (i = 0; i < RKISP2_RAWAWB_REGION_NUM; i++) {
+			u32 off = 0x30 * i;
+
+			awb->sum_rgain_nor[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_RGAIN_NOR_0 + off);
+			awb->sum_bgain_nor[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_BGAIN_NOR_0 + off);
+			awb->wp_num_nor[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_WP_NUM_NOR_0 + off);
+			awb->sum_rgain_big[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_RGAIN_BIG_0 + off);
+			awb->sum_bgain_big[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_BGAIN_BIG_0 + off);
+			awb->wp_num_big[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_WP_NUM_BIG_0 + off);
+			awb->wp_num2[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_WPNUM2_0 + 4 * i);
+		}
+
+		for (i = 0; i < RKISP2_RAWAWB_MULTIWINDOW_NUM; i++) {
+			u32 off = 0x30 * i;
+
+			awb->sum_r_nor_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_SUM_R_NOR_MULTIWINDOW0 + off);
+			awb->sum_b_nor_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_SUM_B_NOR_MULTIWINDOW0 + off);
+			awb->wp_nm_nor_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_WP_NM_NOR_MULTIWINDOW0 + off);
+			awb->sum_r_big_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_SUM_R_BIG_MULTIWINDOW0 + off);
+			awb->sum_b_big_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_SUM_B_BIG_MULTIWINDOW0 + off);
+			awb->wp_nm_big_multiwindow[i] += rkisp2_read_core(rkisp2,
+				core, ISP3X_RAWAWB_WP_NM_BIG_MULTIWINDOW0 + off);
+		}
+
+		for (i = 0; i < RKISP2_RAWAWB_EXC_STAT_NUM; i++) {
+			u32 off = 0x10 * i;
+
+			awb->sum_r_exc[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_R_EXC0 + off);
+			awb->sum_b_exc[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_SUM_B_EXC0 + off);
+			awb->wp_nm_exc[i] += rkisp2_read_core(rkisp2, core,
+				ISP3X_RAWAWB_WP_NM_EXC0 + off);
+		}
+
+		for (i = 0; i < RKISP2_RAWAWB_YHIST_NUM / 2; i++) {
+			val = rkisp2_read_core(rkisp2, core,
+					       ISP3X_RAWAWB_Y_HIST01 + 4 * i);
+			awb->yhist_bin[2 * i] += val & 0xffff;
+			awb->yhist_bin[2 * i + 1] += val >> 16;
+		}
+	}
+	awb->done = 1;
+}
+
 static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 				    u32 status,
 				    struct v4l2_isp_buffer *pbuf)
@@ -368,6 +443,7 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 	struct rkisp2_device *rkisp2 = stats->rkisp2;
 	union rkisp2_stats_block *block;
 	struct rkisp2_stats_awb *awb;
+	struct rkisp2_stats_rawawb *full = NULL;
 	unsigned int ctrl = ISP21_RAWAWB_CTRL;
 	unsigned int i, core;
 	u32 val1, val2;
@@ -378,6 +454,14 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 		return;
 
 	awb = &block->awb;
+
+	/* The full AWB block, only while RKISP2_PARAMS_BLOCK_RAWAWB owns it. */
+	if (rkisp2->params.meas_stats & RKISP2_MEAS_RAWAWB) {
+		block = rkisp2_init_stats_block(rkisp2, pbuf,
+						RKISP2_STATS_BLOCK_RAWAWB);
+		if (!IS_ERR(block))
+			full = &block->rawawb;
+	}
 
 	if (!(status & ISP2X_3A_RAWAWB))
 		return;
@@ -393,6 +477,9 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 		return;
 
 	rkisp2->debug.stats3a_awb_done_count++;
+
+	if (full)
+		rkisp2_stats_rawawb_sums(rkisp2, full);
 
 	/*
 	 * In unite mode each core counted half of the frame with half cells,

@@ -108,6 +108,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_HIST_BIG2: Histogram (big 2)
  * @RKISP2_STATS_BLOCK_AWB: Auto white balance counts
  * @RKISP2_STATS_BLOCK_BLS: Black level measured values
+ * @RKISP2_STATS_BLOCK_RAWAWB: Full ISP30 AWB white-point sums
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -117,6 +118,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_HIST_BIG2,
 	RKISP2_STATS_BLOCK_AWB,
 	RKISP2_STATS_BLOCK_BLS,
+	RKISP2_STATS_BLOCK_RAWAWB,
 };
 
 /**
@@ -209,11 +211,72 @@ struct rkisp2_stats_bls {
 	__u8 reserved[7];
 };
 
+#define RKISP2_RAWAWB_REGION_NUM	7
+#define RKISP2_RAWAWB_MULTIWINDOW_NUM	4
+#define RKISP2_RAWAWB_EXC_STAT_NUM	4
+#define RKISP2_RAWAWB_YHIST_NUM		8
+
+/**
+ * struct rkisp2_stats_rawawb - full ISP30 AWB white-point statistics
+ *
+ * @header: block header (type = RKISP2_STATS_BLOCK_RAWAWB)
+ * @sum_rgain_nor: R gain sum of the white points in the normal region of
+ *		   each of the seven detection regions (RAWAWB_SUM_RGAIN_NOR_n)
+ * @sum_bgain_nor: B gain sum, normal region (RAWAWB_SUM_BGAIN_NOR_n)
+ * @wp_num_nor: White-point count, normal region (RAWAWB_WP_NUM_NOR_n)
+ * @sum_rgain_big: R gain sum, big region (RAWAWB_SUM_RGAIN_BIG_n)
+ * @sum_bgain_big: B gain sum, big region (RAWAWB_SUM_BGAIN_BIG_n)
+ * @wp_num_big: White-point count, big region (RAWAWB_WP_NUM_BIG_n)
+ * @wp_num2: Second white-point count per detection region (RAWAWB_WPNUM2_n)
+ * @sum_r_nor_multiwindow: R sum of each multiwindow, normal region
+ * @sum_b_nor_multiwindow: B sum of each multiwindow, normal region
+ * @wp_nm_nor_multiwindow: White-point count of each multiwindow, normal
+ * @sum_r_big_multiwindow: R sum of each multiwindow, big region
+ * @sum_b_big_multiwindow: B sum of each multiwindow, big region
+ * @wp_nm_big_multiwindow: White-point count of each multiwindow, big
+ * @sum_r_exc: R sum of the first four exclusion regions (RAWAWB_SUM_R_EXCn)
+ * @sum_b_exc: B sum of the first four exclusion regions
+ * @wp_nm_exc: White-point count of the first four exclusion regions
+ * @yhist_bin: White-point luma histogram, eight bins (RAWAWB_Y_HIST01..67,
+ *	       16 bits per bin and core)
+ * @done: Nonzero when the measurement of this frame was read
+ * @reserved: padding
+ *
+ * The registers vendor rkisp_stats_get_rawawb_meas_reg() reads, except the
+ * 15x15 block RAM: that is RKISP2_STATS_BLOCK_AWB (counts_r/g/b/w), which is
+ * filled from the same read of the RAM port. The block is only present
+ * while a RKISP2_PARAMS_BLOCK_RAWAWB block has the module enabled. In
+ * dual-ISP mode every field is the sum of the two cores.
+ */
+struct rkisp2_stats_rawawb {
+	struct v4l2_isp_block_header header;
+	__u32 sum_rgain_nor[RKISP2_RAWAWB_REGION_NUM];
+	__u32 sum_bgain_nor[RKISP2_RAWAWB_REGION_NUM];
+	__u32 wp_num_nor[RKISP2_RAWAWB_REGION_NUM];
+	__u32 sum_rgain_big[RKISP2_RAWAWB_REGION_NUM];
+	__u32 sum_bgain_big[RKISP2_RAWAWB_REGION_NUM];
+	__u32 wp_num_big[RKISP2_RAWAWB_REGION_NUM];
+	__u32 wp_num2[RKISP2_RAWAWB_REGION_NUM];
+	__u32 sum_r_nor_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 sum_b_nor_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 wp_nm_nor_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 sum_r_big_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 sum_b_big_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 wp_nm_big_multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u32 sum_r_exc[RKISP2_RAWAWB_EXC_STAT_NUM];
+	__u32 sum_b_exc[RKISP2_RAWAWB_EXC_STAT_NUM];
+	__u32 wp_nm_exc[RKISP2_RAWAWB_EXC_STAT_NUM];
+	__u32 yhist_bin[RKISP2_RAWAWB_YHIST_NUM];
+	__u8 done;
+	__u8 reserved[3];
+};
+
 #define RKISP2_STATS_MAX_SIZE					\
 	(sizeof(struct rkisp2_stats_ae_lite)			+\
 	sizeof(struct rkisp2_stats_hist) * 4			+\
 	sizeof(struct rkisp2_stats_awb)				+\
-	sizeof(struct rkisp2_stats_bls))
+	sizeof(struct rkisp2_stats_bls)				+\
+	sizeof(struct rkisp2_stats_rawawb))
 
 /*---------- Parameters ------------*/
 
@@ -248,6 +311,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_DRC: Dynamic range compression (tone mapping)
  * @RKISP2_PARAMS_BLOCK_DHAZ: Dehaze and contrast enhancement
  * @RKISP2_PARAMS_BLOCK_3DLUT: 3D color lookup table
+ * @RKISP2_PARAMS_BLOCK_RAWAWB: Full ISP30 AWB measurement
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -278,6 +342,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_DRC,
 	RKISP2_PARAMS_BLOCK_DHAZ,
 	RKISP2_PARAMS_BLOCK_3DLUT,
+	RKISP2_PARAMS_BLOCK_RAWAWB,
 };
 
 /**
@@ -1661,6 +1726,213 @@ struct rkisp2_params_3dlut {
 	__u8 reserved[2];
 } __attribute__((aligned(8)));
 
+/*
+ * Phase 3 blocks: measurement engines (full AWB, the three big AE windows
+ * and the AF focus measure). Each is RKISP2_PARAMS_CONFIG_PRIO_PRE, like
+ * vendor rkisp_params_first_cfg_v3x(), and each has a stats block of its
+ * own that is present in the stats buffer only while a block of this kind
+ * has its module enabled (so a stats buffer for a client that never sends
+ * these blocks is unchanged). ENABLE programs the engine and sets its enable
+ * bit, DISABLE clears only the enable bit, no flag writes nothing.
+ *
+ * Measurement windows are frame coordinates. In dual-ISP mode the driver
+ * gives each core half of a window with rkisp2_unite_window() (half the
+ * size, half the offset, the right core's offset moved by the 128-column
+ * overlap), the same split the AE lite, histogram and reduced AWB blocks
+ * use, and the stats are merged back into one frame-sized result.
+ *
+ * Field widths: where the kernel-doc gives a width it is the register
+ * field the driver packs the value into, as vendor packs it. Vendor masks
+ * only the single-bit flags and the 3-bit selects; a wider value loses its
+ * high bits in the hardware.
+ */
+
+#define RKISP2_RAWAWB_YUV_LS_NUM	4
+#define RKISP2_RAWAWB_WEICURVE_NUM	9
+#define RKISP2_RAWAWB_WEIGHT_NUM	225
+
+/**
+ * struct rkisp2_rawawb_uv_region - one UV white-point detection region
+ *
+ * A quadrilateral in the UV plane (RAWAWB_UV_DETC_VERTEXn_i and
+ * RAWAWB_UV_DETC_ISLOPEnm_i of region i).
+ *
+ * @vertex_u: U of vertices 0 to 3, 16 bits
+ * @vertex_v: V of vertices 0 to 3, 16 bits
+ * @islope: Inverse slopes of edges 0-1, 1-2, 2-3 and 3-0, written as
+ *	    32-bit words
+ */
+struct rkisp2_rawawb_uv_region {
+	__u16 vertex_u[4];
+	__u16 vertex_v[4];
+	__u32 islope[4];
+};
+
+/**
+ * struct rkisp2_rawawb_yuv_ls - one light source of the 3D YUV detection
+ *
+ * Registers RAWAWB_YUV_X_COOR_{Y,U,V}_i, X1X2_DIS_i, INTERP_CURVE_UCOOR_i
+ * and INTERP_CURVE_TH0..2_i of light source i.
+ *
+ * @coor_x1: Y, U and V of the reference point, 16 bits each
+ * @vec_x21: Y, U and V of the reference vector, 16 bits each
+ * @th: Interpolation curve thresholds 0 to 5, 16 bits each
+ * @rotu: Interpolation curve U coordinates 0 to 5, 8 bits each
+ * @dis_x1x2: Distance between the two reference points, 8 bits
+ * @reserved: padding
+ */
+struct rkisp2_rawawb_yuv_ls {
+	__u16 coor_x1[3];
+	__u16 vec_x21[3];
+	__u16 th[6];
+	__u8 rotu[6];
+	__u8 dis_x1x2;
+	__u8 reserved;
+};
+
+/**
+ * struct rkisp2_rawawb_xy_region - one XY white-point detection region
+ *
+ * Registers RAWAWB_XY_DETC_{NOR,BIG}_{X,Y}_i of region i: the normal and
+ * the big rectangle in the XY plane.
+ *
+ * @nor_x: Normal rectangle X0 and X1, 16 bits each
+ * @nor_y: Normal rectangle Y0 and Y1, 16 bits each
+ * @big_x: Big rectangle X0 and X1, 16 bits each
+ * @big_y: Big rectangle Y0 and Y1, 16 bits each
+ */
+struct rkisp2_rawawb_xy_region {
+	__u16 nor_x[2];
+	__u16 nor_y[2];
+	__u16 big_x[2];
+	__u16 big_y[2];
+};
+
+/**
+ * struct rkisp2_rawawb_exc_region - one white-point exclusion region
+ *
+ * Registers RAWAWB_EXC_WP_REGIONi_XU and _YV, and region i's four bits in
+ * RAWAWB_MULTIWINDOW_EXC_CTRL.
+ *
+ * @xu: X (or U) bounds 0 and 1, 16 bits each
+ * @yv: Y (or V) bounds 0 and 1, 16 bits each
+ * @excen: Exclude from the normal (0) and the big (1) region, 1 bit each
+ * @measen: Measure this region (sum_*_exc stats), 1 bit, regions 0 to 3
+ *	    only; ignored for regions 4 to 6, which have no such bit
+ * @domain: 0 for the UV domain, 1 for XY, 1 bit
+ */
+struct rkisp2_rawawb_exc_region {
+	__u16 xu[2];
+	__u16 yv[2];
+	__u8 excen[2];
+	__u8 measen;
+	__u8 domain;
+};
+
+/**
+ * struct rkisp2_params_rawawb - full ISP30 auto white balance measurement
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_RAWAWB`. The registers vendor
+ * isp_rawawb_config() writes (field list from isp3x_rawawb_meas_cfg, own
+ * layout). Results are in RKISP2_STATS_BLOCK_RAWAWB (sums) and
+ * RKISP2_STATS_BLOCK_AWB (the 15x15 block counts).
+ *
+ * This block programs the same AWB engine as RKISP2_PARAMS_BLOCK_AWB_MEAS,
+ * which writes only the window, the limits and the block weights. Send one
+ * of the two: whichever is applied last owns the engine (an enabled
+ * AWB_MEAS block also stops the RAWAWB stats block).
+ *
+ * Disable clears RAWAWB_CTRL bit 0 and leaves the rest.
+ *
+ * @header: The RkISP2 parameters block header
+ * @meas_window: Measurement window, frame coordinates (RAWAWB_WIN_OFFS,
+ *		 RAWAWB_WIN_SIZE, 16 bits each). Split per core in unite mode.
+ * @uv: The seven UV detection regions
+ * @yuv_ls: The four light sources of the 3D YUV detection
+ * @xy: The seven XY detection regions
+ * @exc: The seven exclusion regions
+ * @multiwindow: Four extra windows (RAWAWB_MULTIWINDOWn_OFFS and _SIZE,
+ *		 16 bits each), frame coordinates, split per core in unite
+ *		 mode like @meas_window
+ * @pre_wbgain_inv: Inverse of the white balance gains applied before the
+ *		    engine, R, G and B, 16 bits each
+ * @rgb2ryuv_mat: RGB to rotated YUV matrix, rows Y, U and V, columns R, G
+ *		  and B, 16 bits each (RAWAWB_YUV_RGB2ROT{Y,U,V}_0/1)
+ * @rgb2ryuv_ofs: Y, U and V offsets of that conversion, 16 bits each
+ * @rgb2xy_wt: RGB to XY weights 0 to 2, 16 bits each
+ * @rgb2xy_mat_x: RGB to XY matrix, X row, 16 bits each
+ * @rgb2xy_mat_y: RGB to XY matrix, Y row, 16 bits each
+ * @weicurve_y: Luma weight curve, Y coordinates of its nine points, 8 bits
+ * @weicurve_w: Luma weight curve, weights of its nine points, 8 bits
+ *		(the ninth is packed as 16 bits in YCOOR8, as vendor does)
+ * @rawawb_sel: Tap the engine measures, VI_ISP_PATH RAWAWB_SEL, 2 bits
+ * @uv_en: UV detection enable for the normal (0) and big (1) regions, 1 bit
+ * @xy_en: XY detection enable, normal (0) and big (1), 1 bit
+ * @yuv3d_en: 3D YUV detection enable, normal (0) and big (1), 1 bit
+ * @yuv3d_ls_idx: Light source of each 3D YUV slot, 3 bits each
+ * @wind_size: 0 for the 15x15 block grid, 1 for 8x8 (CTRL bit 18)
+ * @lsc_bypass_en: Measure before lens shading, 1 bit (CTRL bit 19)
+ * @light_num: Number of detection regions in use, 3 bits
+ * @blk_measure_enable: Block (15x15 RAM) measurement enable, 1 bit
+ * @blk_measure_mode: Block measurement mode, 1 bit
+ * @blk_measure_xytype: Block measurement XY type, 1 bit
+ * @blk_rtdw_measure_en: Block measurement of all pixels, 1 bit
+ * @blk_measure_illu_idx: Detection region used by the block measurement,
+ *			  3 bits
+ * @blk_with_luma_wei_en: Apply the luma weight to the block measurement,
+ *			  1 bit
+ * @wp_luma_wei_en: Luma weighting of white points, normal (0) and big (1),
+ *		    1 bit
+ * @wp_blk_wei_en: Block weighting of white points, normal (0) and big (1),
+ *		   1 bit
+ * @wp_hist_xytype: Luma histogram XY type, 1 bit
+ * @limits: Pixel limits for white-point detection, [0] min and [1] max,
+ *	    8 bits each (RAWAWB_LIMIT_*)
+ * @multiwindow_en: Multiwindow enable, MULTIWINDOW_EXC_CTRL bit 31
+ * @weights: 15x15 block weights, 6 bits each, row-major. In unite mode each
+ *	     core's half cells take the weight of their grid cell, as in
+ *	     RKISP2_PARAMS_BLOCK_AWB_MEAS.
+ * @reserved: padding
+ */
+struct rkisp2_params_rawawb {
+	struct v4l2_isp_params_block_header header;
+	struct rkisp2_isp_window meas_window;
+	struct rkisp2_rawawb_uv_region uv[RKISP2_RAWAWB_REGION_NUM];
+	struct rkisp2_rawawb_yuv_ls yuv_ls[RKISP2_RAWAWB_YUV_LS_NUM];
+	struct rkisp2_rawawb_xy_region xy[RKISP2_RAWAWB_REGION_NUM];
+	struct rkisp2_rawawb_exc_region exc[RKISP2_RAWAWB_REGION_NUM];
+	struct rkisp2_isp_window multiwindow[RKISP2_RAWAWB_MULTIWINDOW_NUM];
+	__u16 pre_wbgain_inv[3];
+	__u16 rgb2ryuv_mat[3][3];
+	__u16 rgb2ryuv_ofs[3];
+	__u16 rgb2xy_wt[3];
+	__u16 rgb2xy_mat_x[3];
+	__u16 rgb2xy_mat_y[3];
+	__u8 weicurve_y[RKISP2_RAWAWB_WEICURVE_NUM];
+	__u8 weicurve_w[RKISP2_RAWAWB_WEICURVE_NUM];
+	__u8 rawawb_sel;
+	__u8 uv_en[2];
+	__u8 xy_en[2];
+	__u8 yuv3d_en[2];
+	__u8 yuv3d_ls_idx[RKISP2_RAWAWB_YUV_LS_NUM];
+	__u8 wind_size;
+	__u8 lsc_bypass_en;
+	__u8 light_num;
+	__u8 blk_measure_enable;
+	__u8 blk_measure_mode;
+	__u8 blk_measure_xytype;
+	__u8 blk_rtdw_measure_en;
+	__u8 blk_measure_illu_idx;
+	__u8 blk_with_luma_wei_en;
+	__u8 wp_luma_wei_en[2];
+	__u8 wp_blk_wei_en[2];
+	__u8 wp_hist_xytype;
+	struct rkisp2_isp_awb_color_quad limits[2];
+	__u8 multiwindow_en;
+	__u8 weights[RKISP2_RAWAWB_WEIGHT_NUM];
+	__u8 reserved[7];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1687,6 +1959,7 @@ struct rkisp2_params_3dlut {
 	sizeof(struct rkisp2_params_sharp)			+\
 	sizeof(struct rkisp2_params_drc)			+\
 	sizeof(struct rkisp2_params_dhaz)			+\
-	sizeof(struct rkisp2_params_3dlut))
+	sizeof(struct rkisp2_params_3dlut)			+\
+	sizeof(struct rkisp2_params_rawawb))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

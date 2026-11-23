@@ -67,6 +67,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_drc *drc;
 	const struct rkisp2_params_dhaz *dhaz;
 	const struct rkisp2_params_3dlut *lut3d;
+	const struct rkisp2_params_rawawb *rawawb;
 	const __u8 *data;
 };
 
@@ -122,6 +123,8 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
 static void rkisp2_params_3dlut(struct rkisp2_params *params,
 				union rkisp2_params_block block);
+static void rkisp2_params_rawawb(struct rkisp2_params *params,
+				 union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -167,6 +170,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DRC, drc, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DHAZ, dhaz, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(3DLUT, 3dlut, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAWB, rawawb, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -199,6 +203,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(DRC, drc),
 	RKISP2_PARAMS_BLOCK_INFO(DHAZ, dhaz),
 	RKISP2_PARAMS_BLOCK_INFO(3DLUT, 3dlut),
+	RKISP2_PARAMS_BLOCK_INFO(RAWAWB, rawawb),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -214,11 +219,31 @@ static_assert(sizeof(struct rkisp2_params_sharp) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_drc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_dhaz) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_3dlut) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_rawawb) % 8 == 0);
 /* One 32-bit DMA word per 3D LUT sample. */
 static_assert(RKISP2_PARAMS_LUT3D_SIZE == RKISP2_3DLUT_SAMPLES * 4);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
+/* The repeated RAWAWB register groups the handler writes in loops. */
+static_assert(ISP3X_RAWAWB_UV_DETC_VERTEX0_6 - ISP3X_RAWAWB_UV_DETC_VERTEX0_0 ==
+	      6 * 0x20);
+static_assert(ISP3X_RAWAWB_UV_DETC_ISLOPE30_6 - ISP3X_RAWAWB_UV_DETC_VERTEX0_6 ==
+	      0x1c);
+static_assert(ISP3X_RAWAWB_UV_DETC_ISLOPE10_5 - ISP3X_RAWAWB_UV_DETC_VERTEX0_5 ==
+	      0x14);
+static_assert(ISP3X_RAWAWB_YUV_X_COOR_Y_3 - ISP3X_RAWAWB_YUV_X_COOR_Y_0 ==
+	      3 * 0x20);
+static_assert(ISP3X_RAWAWB_YUV_INTERP_CURVE_TH2_3 -
+	      ISP3X_RAWAWB_YUV_X_COOR_Y_3 == 0x1c);
+static_assert(ISP3X_RAWAWB_XY_DETC_NOR_X_6 - ISP3X_RAWAWB_XY_DETC_NOR_X_0 ==
+	      6 * 0x18);
+static_assert(ISP3X_RAWAWB_XY_DETC_BIG_Y_6 - ISP3X_RAWAWB_XY_DETC_NOR_X_6 ==
+	      0xc);
+static_assert(ISP3X_RAWAWB_MULTIWINDOW3_SIZE - ISP3X_RAWAWB_MULTIWINDOW0_OFFS ==
+	      3 * 8 + 4);
+static_assert(ISP3X_RAWAWB_EXC_WP_REGION6_YV - ISP3X_RAWAWB_EXC_WP_REGION0_XU ==
+	      6 * 8 + 4);
 
 /* The image-effect uAPI numbers are V4L2_COLORFX_* (7.3 v4l2-controls.h). */
 static_assert(RKISP2_IE_EFFECT_BW == V4L2_COLORFX_BW);
@@ -1077,6 +1102,9 @@ static void rkisp2_params_awb_meas(struct rkisp2_params *params,
 
 	// This options looks like it's required to get "useful" data out
 	rkisp2_param_set_bits(params, ISP21_RAWAWB_BLK_CTRL, 0x1);
+
+	/* This block now owns the engine: no full-AWB stats block. */
+	params->meas_stats &= ~RKISP2_MEAS_RAWAWB;
 
 	control |= ISP3X_RAWAWB_CTRL_EN;
 	rkisp2_write(params->rkisp2, ISP3X_RAWAWB_CTRL, control);
@@ -2269,6 +2297,285 @@ static void rkisp2_params_3dlut(struct rkisp2_params *params,
 	rkisp2_param_set_bits(params, ISP3X_3DLUT_UPDATE, BIT(0));
 }
 
+/*
+ * Bit 31 of the measurement engines' CTRL registers (RAWAWB, RAWAE_BIG*,
+ * RAWAF) is the measure-done flag, set by the hardware and cleared by
+ * writing it back (the stats ISR does that). Vendor's enable paths clear
+ * it (ISP3X_REG_WR_MASK) before writing CTRL, so a read-modify-write here
+ * never writes back a done flag the params path did not see.
+ */
+#define RKISP2_MEAS_CTRL_DONE		BIT(31)
+
+/* One measurement window for one core: rkisp2_unite_window() in unite mode. */
+static void rkisp2_params_meas_window(struct rkisp2_device *rkisp2,
+				      unsigned int core,
+				      const struct rkisp2_isp_window *win,
+				      u32 *h_offs, u32 *h_size)
+{
+	*h_offs = win->h_offs;
+	*h_size = win->h_size;
+	if (rkisp2_is_unite(rkisp2))
+		rkisp2_unite_window(core, win->h_size, win->h_offs, h_size,
+				    h_offs);
+}
+
+/*
+ * Full ISP30 AWB: vendor isp_rawawb_config() then isp_rawawb_enable().
+ * Config keeps the CTRL enable bit and enable sets it, so ENABLE here
+ * writes CTRL once with the enable set. The window, the four multiwindows
+ * and the block weights are per core in unite mode; the rest is the same
+ * on both cores. Vendor writes the weight SRAM in the config path only when
+ * one ISP is driven by one device (is_single), which this driver always is.
+ */
+static void rkisp2_params_rawawb(struct rkisp2_params *params,
+				 union rkisp2_params_block block)
+{
+	const struct rkisp2_params_rawawb *arg = block.rawawb;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i, core;
+	u32 val, h_offs, h_size;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_RAWAWB_CTRL,
+					ISP3X_MODULE_EN |
+					RKISP2_MEAS_CTRL_DONE);
+		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+		params->meas_stats &= ~RKISP2_MEAS_RAWAWB;
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_BLK_CTRL,
+		     (arg->blk_measure_enable & 0x1) |
+		     (arg->blk_measure_mode & 0x1) << 1 |
+		     (arg->blk_measure_xytype & 0x1) << 2 |
+		     (arg->blk_rtdw_measure_en & 0x1) << 3 |
+		     (arg->blk_measure_illu_idx & 0x7) << 4 |
+		     (arg->blk_with_luma_wei_en & 0x1) << 8);
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		rkisp2_params_meas_window(rkisp2, core, &arg->meas_window,
+					  &h_offs, &h_size);
+		rkisp2_write_core(rkisp2, core, ISP3X_RAWAWB_WIN_OFFS,
+				  RKISP2_CIF_ISP_PACK_2SHORT(h_offs,
+							     arg->meas_window.v_offs));
+		rkisp2_write_core(rkisp2, core, ISP3X_RAWAWB_WIN_SIZE,
+				  RKISP2_CIF_ISP_PACK_2SHORT(h_size,
+							     arg->meas_window.v_size));
+	}
+
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_LIMIT_RG_MAX,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->limits[1].r,
+						arg->limits[1].g));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_LIMIT_BY_MAX,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->limits[1].b,
+						arg->limits[1].y));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_LIMIT_RG_MIN,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->limits[0].r,
+						arg->limits[0].g));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_LIMIT_BY_MIN,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->limits[0].b,
+						arg->limits[0].y));
+
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_WEIGHT_CURVE_CTRL,
+		     (arg->wp_luma_wei_en[0] & 0x1) |
+		     (arg->wp_luma_wei_en[1] & 0x1) << 1 |
+		     (arg->wp_blk_wei_en[0] & 0x1) << 2 |
+		     (arg->wp_blk_wei_en[1] & 0x1) << 3 |
+		     (arg->wp_hist_xytype & 0x1) << 4);
+
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_XCOOR03,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->weicurve_y[0],
+					       arg->weicurve_y[1],
+					       arg->weicurve_y[2],
+					       arg->weicurve_y[3]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_XCOOR47,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->weicurve_y[4],
+					       arg->weicurve_y[5],
+					       arg->weicurve_y[6],
+					       arg->weicurve_y[7]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_XCOOR8,
+		     arg->weicurve_y[8]);
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_YCOOR03,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->weicurve_w[0],
+					       arg->weicurve_w[1],
+					       arg->weicurve_w[2],
+					       arg->weicurve_w[3]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_YCOOR47,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->weicurve_w[4],
+					       arg->weicurve_w[5],
+					       arg->weicurve_w[6],
+					       arg->weicurve_w[7]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_YWEIGHT_CURVE_YCOOR8,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->weicurve_w[8],
+						arg->pre_wbgain_inv[0]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_PRE_WBGAIN_INV,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->pre_wbgain_inv[1],
+						arg->pre_wbgain_inv[2]));
+
+	/* UV regions: 4 vertices then 4 inverse slopes, 0x20 per region. */
+	for (i = 0; i < RKISP2_RAWAWB_REGION_NUM; i++) {
+		const struct rkisp2_rawawb_uv_region *uv = &arg->uv[i];
+		u32 base = ISP3X_RAWAWB_UV_DETC_VERTEX0_0 + 0x20 * i;
+		unsigned int j;
+
+		for (j = 0; j < 4; j++)
+			rkisp2_write(rkisp2, base + 4 * j,
+				     RKISP2_CIF_ISP_PACK_2SHORT(uv->vertex_u[j],
+								uv->vertex_v[j]));
+		for (j = 0; j < 4; j++)
+			rkisp2_write(rkisp2, base + 0x10 + 4 * j, uv->islope[j]);
+	}
+
+	/* RGB to rotated YUV: ROT{Y,U,V}_0 = mat0|mat1, _1 = mat2|offset. */
+	for (i = 0; i < 3; i++) {
+		rkisp2_write(rkisp2, ISP3X_RAWAWB_YUV_RGB2ROTY_0 + 8 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->rgb2ryuv_mat[i][0],
+							arg->rgb2ryuv_mat[i][1]));
+		rkisp2_write(rkisp2, ISP3X_RAWAWB_YUV_RGB2ROTY_1 + 8 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->rgb2ryuv_mat[i][2],
+							arg->rgb2ryuv_ofs[i]));
+	}
+
+	/* 3D YUV light sources, 0x20 per light source. */
+	for (i = 0; i < RKISP2_RAWAWB_YUV_LS_NUM; i++) {
+		const struct rkisp2_rawawb_yuv_ls *ls = &arg->yuv_ls[i];
+		u32 base = ISP3X_RAWAWB_YUV_X_COOR_Y_0 + 0x20 * i;
+		unsigned int j;
+
+		for (j = 0; j < 3; j++)
+			rkisp2_write(rkisp2, base + 4 * j,
+				     RKISP2_CIF_ISP_PACK_2SHORT(ls->coor_x1[j],
+								ls->vec_x21[j]));
+		rkisp2_write(rkisp2, base + 0xc,
+			     RKISP2_CIF_ISP_PACK_4BYTE(ls->dis_x1x2, 0,
+						       ls->rotu[0],
+						       ls->rotu[1]));
+		rkisp2_write(rkisp2, base + 0x10,
+			     RKISP2_CIF_ISP_PACK_4BYTE(ls->rotu[2], ls->rotu[3],
+						       ls->rotu[4],
+						       ls->rotu[5]));
+		for (j = 0; j < 3; j++)
+			rkisp2_write(rkisp2, base + 0x14 + 4 * j,
+				     RKISP2_CIF_ISP_PACK_2SHORT(ls->th[2 * j],
+								ls->th[2 * j + 1]));
+	}
+
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_RGB2XY_WT01,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->rgb2xy_wt[0],
+						arg->rgb2xy_wt[1]));
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_RGB2XY_WT2, arg->rgb2xy_wt[2]);
+	for (i = 0; i < 3; i++)
+		rkisp2_write(rkisp2, ISP3X_RAWAWB_RGB2XY_MAT0_XY + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->rgb2xy_mat_x[i],
+							arg->rgb2xy_mat_y[i]));
+
+	/* XY regions: NOR_X, NOR_Y, BIG_X, BIG_Y, 0x18 per region. */
+	for (i = 0; i < RKISP2_RAWAWB_REGION_NUM; i++) {
+		const struct rkisp2_rawawb_xy_region *xy = &arg->xy[i];
+		u32 base = ISP3X_RAWAWB_XY_DETC_NOR_X_0 + 0x18 * i;
+
+		rkisp2_write(rkisp2, base,
+			     RKISP2_CIF_ISP_PACK_2SHORT(xy->nor_x[0],
+							xy->nor_x[1]));
+		rkisp2_write(rkisp2, base + 4,
+			     RKISP2_CIF_ISP_PACK_2SHORT(xy->nor_y[0],
+							xy->nor_y[1]));
+		rkisp2_write(rkisp2, base + 8,
+			     RKISP2_CIF_ISP_PACK_2SHORT(xy->big_x[0],
+							xy->big_x[1]));
+		rkisp2_write(rkisp2, base + 0xc,
+			     RKISP2_CIF_ISP_PACK_2SHORT(xy->big_y[0],
+							xy->big_y[1]));
+	}
+
+	/*
+	 * Four bits per exclusion region: excen0, excen1, measen, domain.
+	 * Regions 4 to 6 have no measen bit.
+	 */
+	val = (arg->multiwindow_en & 0x1) << 31;
+	for (i = 0; i < RKISP2_RAWAWB_REGION_NUM; i++) {
+		const struct rkisp2_rawawb_exc_region *exc = &arg->exc[i];
+
+		val |= ((exc->excen[0] & 0x1) |
+			(exc->excen[1] & 0x1) << 1 |
+			(i < 4 ? (exc->measen & 0x1) << 2 : 0) |
+			(exc->domain & 0x1) << 3) << (4 * i);
+	}
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_MULTIWINDOW_EXC_CTRL, val);
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		for (i = 0; i < RKISP2_RAWAWB_MULTIWINDOW_NUM; i++) {
+			const struct rkisp2_isp_window *win = &arg->multiwindow[i];
+
+			rkisp2_params_meas_window(rkisp2, core, win,
+						  &h_offs, &h_size);
+			rkisp2_write_core(rkisp2, core,
+					  ISP3X_RAWAWB_MULTIWINDOW0_OFFS + 8 * i,
+					  RKISP2_CIF_ISP_PACK_2SHORT(h_offs,
+								     win->v_offs));
+			rkisp2_write_core(rkisp2, core,
+					  ISP3X_RAWAWB_MULTIWINDOW0_SIZE + 8 * i,
+					  RKISP2_CIF_ISP_PACK_2SHORT(h_size,
+								     win->v_size));
+		}
+	}
+
+	for (i = 0; i < RKISP2_RAWAWB_REGION_NUM; i++) {
+		const struct rkisp2_rawawb_exc_region *exc = &arg->exc[i];
+
+		rkisp2_write(rkisp2, ISP3X_RAWAWB_EXC_WP_REGION0_XU + 8 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(exc->xu[0], exc->xu[1]));
+		rkisp2_write(rkisp2, ISP3X_RAWAWB_EXC_WP_REGION0_YV + 8 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(exc->yv[0], exc->yv[1]));
+	}
+
+	/* Block weights: 45 words of five 6-bit weights to the WRAM port. */
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		for (i = 0; i < RKISP2_RAWAWB_WEIGHT_NUM / 5; i++) {
+			u8 w[5];
+			unsigned int j;
+
+			for (j = 0; j < 5; j++)
+				w[j] = rkisp2_hist_weight(rkisp2, core,
+							  arg->weights,
+							  5 * i + j, 15);
+			rkisp2_write_core(rkisp2, core,
+					  ISP3X_RAWAWB_WRAM_DATA_BASE,
+					  (w[0] & 0x3f) | (w[1] & 0x3f) << 6 |
+					  (w[2] & 0x3f) << 12 |
+					  (w[3] & 0x3f) << 18 |
+					  (w[4] & 0x3f) << 24);
+		}
+	}
+
+	val = ISP3X_MODULE_EN |
+	      (arg->uv_en[0] & 0x1) << 1 |
+	      (arg->xy_en[0] & 0x1) << 2 |
+	      (arg->yuv3d_en[0] & 0x1) << 3 |
+	      (arg->yuv3d_ls_idx[0] & 0x7) << 4 |
+	      (arg->yuv3d_ls_idx[1] & 0x7) << 7 |
+	      (arg->yuv3d_ls_idx[2] & 0x7) << 10 |
+	      (arg->yuv3d_ls_idx[3] & 0x7) << 13 |
+	      (arg->wind_size & 0x1) << 18 |
+	      (arg->lsc_bypass_en & 0x1) << 19 |
+	      (arg->light_num & 0x7) << 20 |
+	      (arg->uv_en[1] & 0x1) << 24 |
+	      (arg->xy_en[1] & 0x1) << 25 |
+	      (arg->yuv3d_en[1] & 0x1) << 26;
+	rkisp2_write(rkisp2, ISP3X_RAWAWB_CTRL, val);
+
+	val = rkisp2_read(rkisp2, ISP3X_VI_ISP_PATH);
+	val &= ~ISP3X_RAWAWB_SEL(3);
+	val |= ISP3X_RAWAWB_SEL(arg->rawawb_sel);
+	rkisp2_write(rkisp2, ISP3X_VI_ISP_PATH, val);
+
+	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+	params->meas_stats |= RKISP2_MEAS_RAWAWB;
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -2360,6 +2667,8 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	 * later buffer can still override it for CPROC and IE.
 	 */
 	params->quantization = mp_src_frm->quantization;
+	/* Phase 3 stats blocks appear again once a block enables them. */
+	params->meas_stats = 0;
 
 	rkisp2_resizer_pre_configure(rkisp2, sink_frm, mp_src_frm, sp_src_frm);
 

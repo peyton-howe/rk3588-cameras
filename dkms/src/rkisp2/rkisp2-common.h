@@ -378,6 +378,15 @@ struct rkisp2_params_lut3d_buf {
 #define RKISP2_PARAMS_LUT3D_SIZE	(9 * 9 * 9 * 4)
 
 /*
+ * Measurement engines whose stats block is in the stats buffer
+ * (struct rkisp2_params.meas_stats). A Phase 3 params block sets its bit
+ * when it enables the engine and clears it on disable; the stats ISR emits
+ * the block only while the bit is set, so a client that never sends these
+ * blocks gets the same stats buffer as before.
+ */
+#define RKISP2_MEAS_RAWAWB		BIT(0)
+
+/*
  * struct rkisp2_params - ISP input parameters device
  *
  * @vnode:			video node
@@ -388,6 +397,8 @@ struct rkisp2_params_lut3d_buf {
  * @quantization:		source pad range at stream start, overridable by CGC
  * @lut3d:			3D LUT DMA buffers (NULL vaddr if allocation failed)
  * @lut3d_idx:			the 3D LUT buffer the next 3DLUT block fills
+ * @meas_stats:			RKISP2_MEAS_* engines a params block enabled,
+ *				read by the stats ISR; cleared at stream start
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -406,6 +417,7 @@ struct rkisp2_params {
 
 	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
 	unsigned int lut3d_idx;
+	u32 meas_stats;
 };
 
 /*
