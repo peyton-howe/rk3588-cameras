@@ -254,10 +254,14 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		/*
 		 * Phase 3 measurement engines. CTRL bit 0 is each engine's
 		 * enable and bit 31 its measure-done flag. VI_ISP_PATH holds the
-		 * tap selects, ISP_3A_IMSC the 3A interrupt mask. Left core.
+		 * tap selects, ISP_3A_IMSC the 3A interrupt mask and
+		 * ISP_3A_RIS the raw 3A status, which also shows an engine's
+		 * measurement that finished after its interrupt was masked.
+		 * Left core.
 		 */
 		RKISP2_DEBUG_REG3X(VI_ISP_PATH),
 		RKISP2_DEBUG_REG3X(ISP_3A_IMSC),
+		RKISP2_DEBUG_REG3X(ISP_3A_RIS),
 		RKISP2_DEBUG_REG3X(RAWAWB_CTRL),
 		RKISP2_DEBUG_REG3X(RAWAWB_BLK_CTRL),
 		RKISP2_DEBUG_REG3X(RAWAWB_WIN_OFFS),
@@ -274,7 +278,15 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(RAWAWB_RGB2XY_MAT0_XY),
 		RKISP2_DEBUG_REG3X(RAWAWB_XY_DETC_NOR_X_0),
 		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW_EXC_CTRL),
+		/* Multiwindow SIZE holds the end coordinate (offset + size). */
 		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW0_OFFS),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW0_SIZE),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW1_OFFS),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW1_SIZE),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW2_OFFS),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW2_SIZE),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW3_OFFS),
+		RKISP2_DEBUG_REG3X(RAWAWB_MULTIWINDOW3_SIZE),
 		RKISP2_DEBUG_REG3X(RAWAWB_EXC_WP_REGION0_XU),
 		RKISP2_DEBUG_REG3X(RAWAWB_WP_NUM_NOR_0),
 		/* Big AE windows: rawae1 is BIG2 */
