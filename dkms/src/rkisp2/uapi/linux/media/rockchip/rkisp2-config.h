@@ -2131,20 +2131,25 @@ struct rkisp2_af_ldg_curve {
  * @header: The RkISP2 parameters block header
  * @win: Windows A and B, frame coordinates (16 bits each; the register
  *	 holds V in the low half). Split per core in unite mode.
- * @gamma_y: Gamma curve, 17 points, 16 bits each (RAWAF_GAMMA_Y0..8)
+ * @gamma_y: Gamma curve, 17 points of 10 bits (0..1023, rkaiq's range;
+ *	     a value of 1024 reads back as 0), written to RAWAF_GAMMA_Y0..8
  * @afm_thres: Focus value threshold, low 16 bits of RAWAF_THRES (the high
  *	       half keeps its value)
  * @h_fv_thresh: Horizontal focus value threshold, 16 bits
  * @v_fv_thresh: Vertical focus value threshold, 16 bits
  * @highlit_thresh: Highlight threshold, written as the whole register
- * @h1iir1_coe: First horizontal filter, first IIR stage, 16 bits each
+ * @h1iir1_coe: First horizontal filter, first IIR stage
  * @h1iir2_coe: First horizontal filter, second IIR stage
  * @h2iir1_coe: Second horizontal filter, first IIR stage
  * @h2iir2_coe: Second horizontal filter, second IIR stage
- * @v1iir_coe: First vertical IIR filter, 16 bits each
- * @v2iir_coe: Second vertical IIR filter, 16 bits each
- * @v1fir_coe: First vertical FIR filter, 16 bits each
- * @v2fir_coe: Second vertical FIR filter, 16 bits each
+ * @v1iir_coe: First vertical IIR filter
+ * @v2iir_coe: Second vertical IIR filter
+ * @v1fir_coe: First vertical FIR filter
+ * @v2fir_coe: Second vertical FIR filter
+ *
+ * Every filter coefficient is a 12-bit two's complement value (-2047..2047,
+ * rkaiq's range). The driver writes the s16 as is, like vendor; each
+ * register half stores only bits 11:0, so -37 (0xffdb) reads back as 0xfdb.
  * @curve_h: Horizontal luma-dependent gain curves
  * @curve_v: Vertical luma-dependent gain curves
  * @rawaf_sel: Tap the engine measures, VI_ISP_PATH RAWAF_SEL, 2 bits
