@@ -107,6 +107,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_HIST_BIG1: Histogram (big 1)
  * @RKISP2_STATS_BLOCK_HIST_BIG2: Histogram (big 2)
  * @RKISP2_STATS_BLOCK_AWB: Auto white balance counts
+ * @RKISP2_STATS_BLOCK_BLS: Black level measured values
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -115,6 +116,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_HIST_BIG1,
 	RKISP2_STATS_BLOCK_HIST_BIG2,
 	RKISP2_STATS_BLOCK_AWB,
+	RKISP2_STATS_BLOCK_BLS,
 };
 
 /**
@@ -180,10 +182,38 @@ struct rkisp2_stats_awb {
 	__u8 reserved;
 };
 
+/**
+ * struct rkisp2_stats_bls - statistics black level measured values
+ *
+ * @header: block header (type = RKISP2_STATS_BLOCK_BLS)
+ * @meas_r: Measured black level of the red pixels
+ * @meas_gr: Measured black level of the green pixels on red rows
+ * @meas_gb: Measured black level of the green pixels on blue rows
+ * @meas_b: Measured black level of the blue pixels
+ * @done: Nonzero when the BLS block is in measured (auto) mode and the
+ *	  values are valid
+ * @reserved: padding
+ *
+ * Unlike struct rkisp2_isp_bls_fixed_val, these are colors, not Bayer
+ * positions: the driver maps the A/B/C/D measured registers to R/Gr/Gb/B
+ * from the sink Bayer pattern, as vendor rkisp_stats_get_bls_stats() does.
+ * In dual-ISP mode they are the mean of the two cores' measurements.
+ */
+struct rkisp2_stats_bls {
+	struct v4l2_isp_block_header header;
+	__u16 meas_r;
+	__u16 meas_gr;
+	__u16 meas_gb;
+	__u16 meas_b;
+	__u8 done;
+	__u8 reserved[7];
+};
+
 #define RKISP2_STATS_MAX_SIZE					\
 	(sizeof(struct rkisp2_stats_ae_lite)			+\
 	sizeof(struct rkisp2_stats_hist) * 4			+\
-	sizeof(struct rkisp2_stats_awb))
+	sizeof(struct rkisp2_stats_awb)				+\
+	sizeof(struct rkisp2_stats_bls))
 
 /*---------- Parameters ------------*/
 
@@ -338,12 +368,18 @@ struct rkisp2_isp_awb_color_quad {
  * @bls_window2: Measurement window 2 size
  * @bls_samples: Set amount of measured pixels for each Bayer position
  *		 (A, B, C and D) to 2^bls_samples. (TODO needs confirmation)
- * @reserved: padding
+ * @bls1_en: Nonzero enables the second subtractor (BLS1) with
+ *	     @bls1_fixed_val. Zero leaves BLS1 off, as before this field
+ *	     existed.
  * @bls_fixed_val: Black Level Subtraction fixed values for the BLS module at
  *		   the front of the pipeline
  * @bls1_fixed_val: Black Level Subtraction fixed values for the BLS module after
- *		    bayer noise reduction
+ *		    bayer noise reduction. Same Bayer positions as
+ *		    @bls_fixed_val; the driver does not swizzle them.
  * @reserved1: padding
+ *
+ * The measure windows are full-frame coordinates. In dual-ISP mode the
+ * driver splits them between the two cores.
  */
 struct rkisp2_params_bls {
 	struct v4l2_isp_params_block_header header;
@@ -352,7 +388,7 @@ struct rkisp2_params_bls {
 	struct rkisp2_isp_window bls_window1;
 	struct rkisp2_isp_window bls_window2;
 	__u8 bls_samples;
-	__u8 reserved;
+	__u8 bls1_en;
 	struct rkisp2_isp_bls_fixed_val bls_fixed_val;
 	struct rkisp2_isp_bls_fixed_val bls1_fixed_val;
 	__u8 reserved1[4];
@@ -387,12 +423,26 @@ struct rkisp2_params_awb_gains {
  * @coeff: color correction matrix. Values are 9-bit signed fixed-point numbers with 2 bit integer
  *		and 7 bit fractional part, ranging from -2 (0x100) to +1.992 (0x0FF). 0 is
  *		represented by 0x000 and a coefficient value of 1 as 0x080.
+ * @y_offset: Y offset, 6 bits, packed into bits 29:24 of the first
+ *	      coefficient register (vendor csm_y_offset)
+ * @c_offset: C offset, 8 bits, packed into bits 23:16 of the first
+ *	      coefficient register (vendor csm_c_offset)
+ * @full_range: Nonzero sets the CSM Y and C full-range bits in ISP_CTRL, as
+ *		vendor isp_csm_config() always does. Zero leaves them as
+ *		stream start set them from the source pad quantization.
  * @reserved: padding
+ *
+ * The offsets are always written. Zero offsets are what this block wrote
+ * before the fields existed, because the first coefficient register was
+ * written with the coefficient alone.
  */
 struct rkisp2_params_csm {
 	struct v4l2_isp_params_block_header header;
 	__u16 coeff[3][3];
-	__u8 reserved[6];
+	__u8 y_offset;
+	__u8 c_offset;
+	__u8 full_range;
+	__u8 reserved[3];
 } __attribute__((aligned(8)));
 
 /**
@@ -440,8 +490,10 @@ struct rkisp2_params_ccm {
  * Identified by :c:type:`RKISP2_PARAMS_BLOCK_GOC`.
  *
  * @header: The RkISP2 parameters block header
- * @mode: goc mode (from enum rkisp2_isp_goc_mode)
- * @segments: segments mode (from enum rkisp2_isp_goc_segments)
+ * @mode: goc mode (from enum rkisp2_isp_goc_mode), GAMMA_OUT_CTRL bit 1
+ * @segments: segments mode (from enum rkisp2_isp_goc_segments),
+ *	      GAMMA_OUT_CTRL bit 2. Independent of @mode, as in vendor
+ *	      isp_goc_config() (equ_segm and finalx4_dense_en).
  * @offset: offset value of the gamma out curve
  * @gamma_y: gamma out curve y-axis for all color components
  * @reserved: padding
@@ -558,14 +610,16 @@ struct rkisp2_params_crop {
  *
  * @header: The RkISP2 parameters block header
  * @window_num: 0 for 1x1, 1 for 5x5
- * @reserved: padding
+ * @rawae_sel: Tap the AE engines measure, VI_ISP_PATH RAWAE012_SEL (2 bits,
+ *	       vendor rawae_sel). Zero is the reset tap the driver used
+ *	       before this field existed.
  * @meas_window: Size of measurement window. First window for 5x5.
  * @reserved1: padding
  */
 struct rkisp2_params_ae_lite {
 	struct v4l2_isp_params_block_header header;
 	__u8 window_num;
-	__u8 reserved;
+	__u8 rawae_sel;
 	struct rkisp2_isp_window meas_window;
 	__u8 reserved1[6];
 } __attribute__((aligned(8)));
@@ -609,6 +663,9 @@ struct rkisp2_params_hist_lite {
  * Identified by :c:type:`RKISP2_PARAMS_BLOCK_HIST_BIG{0,1,2}`.
  *
  * @window_num: 0 or 1 for 5x5, 2 or 3 for 15x15
+ *
+ * @weights is dense in the grid that @window_num selects: the first 25
+ * entries for 5x5, all 225 for 15x15, row-major.
  */
 struct rkisp2_params_hist_big {
 	struct v4l2_isp_params_block_header header;
@@ -654,8 +711,12 @@ struct rkisp2_params_awb_meas {
  * does not send it keeps the filter the ISP turned on at start.
  *
  * @header: The RkISP2 parameters block header
- * @filter1_coe: Green interpolation filter 1. Index 0 is coefficient 1.
- * @filter2_coe: Green interpolation filter 2. Index 0 is coefficient 1.
+ * @filter1_coe: Green interpolation filter 1. Index 0 is coefficient 1
+ *		 (vendor filter1_coe1), index 4 is coefficient 5. This is
+ *		 intentional: there is no coefficient 0, so do not shift the
+ *		 array to make the index match the vendor name.
+ * @filter2_coe: Green interpolation filter 2. Same convention as
+ *		 @filter1_coe: index 0 is coefficient 1.
  */
 struct rkisp2_params_debayer {
 	struct v4l2_isp_params_block_header header;
@@ -688,14 +749,17 @@ struct rkisp2_params_debayer {
  * @curve_r: Red curve, 17 samples
  * @curve_g: Green curve, 17 samples
  * @curve_b: Blue curve, 17 samples
+ *
+ * Samples are __u16 like vendor isp2x_sdg_cfg. Each sample has its own
+ * register (GAMMA_{R,G,B}_Y_0..16), as in vendor isp_sdg_config().
  */
 struct rkisp2_params_sdg {
 	struct v4l2_isp_params_block_header header;
 	__u32 gamma_dx0;
 	__u32 gamma_dx1;
-	__u32 curve_r[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
-	__u32 curve_g[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
-	__u32 curve_b[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+	__u16 curve_r[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+	__u16 curve_g[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
+	__u16 curve_b[RKISP2_ISP_DEGAMMA_CURVE_SIZE];
 } __attribute__((aligned(8)));
 
 /**
@@ -715,7 +779,10 @@ struct rkisp2_params_cproc {
 	__u8 reserved[4];
 } __attribute__((aligned(8)));
 
-/* effect values match V4L2_COLORFX_*. */
+/*
+ * effect values match V4L2_COLORFX_* (checked against the 7.3
+ * v4l2-controls.h). The driver asserts this at build time.
+ */
 #define RKISP2_IE_EFFECT_NONE		0
 #define RKISP2_IE_EFFECT_BW		1
 #define RKISP2_IE_EFFECT_SEPIA		2
@@ -760,6 +827,10 @@ struct rkisp2_params_ie {
  * yuv_limit selects limited-range YUV and is what CPROC and image
  * effects consult afterwards. Send this block before those two.
  *
+ * As in vendor isp_cgc_config(), limited range is applied through CPROC,
+ * not the CGC limit bit: yuv_limit sets CPROC_CTRL to enable plus Y-in
+ * full range, which turns CPROC on.
+ *
  * @header: The RkISP2 parameters block header
  * @yuv_limit: Non-zero for limited-range YUV
  * @ratio_en: Enable the CGC ratio bit
@@ -773,7 +844,8 @@ struct rkisp2_params_cgc {
 
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
- * driver when any of these is set.
+ * driver when any of these is set. The driver ignores a bit until the
+ * consuming module has a handler, so today every bit is ignored.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)

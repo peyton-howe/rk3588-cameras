@@ -374,7 +374,7 @@ struct rkisp2_stats {
  * @buf_lock:			locks the buffer list 'params'
  * @params:			queue of rkisp2_buffer
  * @raw_type:			the bayer pattern on the isp video sink pad
- * @quantization:		range selected by the CGC block
+ * @quantization:		source pad range at stream start, overridable by CGC
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -385,7 +385,10 @@ struct rkisp2_params {
 
 	enum rkisp2_fmt_raw_pat_type raw_type;
 
-	/* Set by the CGC block. CPROC and image effects read it. */
+	/*
+	 * Seeded from the source pad at stream start, then set by the CGC
+	 * block. CPROC and image effects read it.
+	 */
 	enum v4l2_quantization quantization;
 };
 

@@ -3271,6 +3271,9 @@
 
 #define ISP32_EXPD_DATA(a, b)		((a) | (b) << 16)
 
+/* Bit 0 of a module's ctrl register (GAIN_CTRL, LDCH_STS, ...) */
+#define ISP3X_MODULE_EN			BIT(0)
+
 /* GAIN */
 #define ISP3X_GAIN_2DDR_EN		BIT(24)
 #define ISP3X_GAIN_2DDR_MODE(a)		(((a) & 0x3) << 25)

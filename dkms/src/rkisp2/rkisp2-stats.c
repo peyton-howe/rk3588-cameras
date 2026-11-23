@@ -28,8 +28,9 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(HIST_LITE, hist),
 	RKISP2_STATS_BLOCK_INFO(HIST_BIG0, hist),
 	RKISP2_STATS_BLOCK_INFO(HIST_BIG1, hist),
-	RKISP2_STATS_BLOCK_INFO(HIST_BIG1, hist),
+	RKISP2_STATS_BLOCK_INFO(HIST_BIG2, hist),
 	RKISP2_STATS_BLOCK_INFO(AWB, awb),
+	RKISP2_STATS_BLOCK_INFO(BLS, bls),
 };
 
 /*
@@ -41,6 +42,7 @@ union rkisp2_stats_block {
 	struct rkisp2_stats_ae_lite ae_lite;
 	struct rkisp2_stats_hist hist;
 	struct rkisp2_stats_awb awb;
+	struct rkisp2_stats_bls bls;
 };
 
 #define rkisp2_init_stats_block(rkisp2, buf, type)			\
@@ -427,6 +429,64 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 	rkisp2_write(rkisp2, ctrl, val1 | ISP3X_RAWAWB_CTRL_MEAS_DONE);
 }
 
+/*
+ * BLS measured values, as vendor rkisp_stats_get_bls_stats(): read the four
+ * measured registers and name them by color from the sink Bayer pattern.
+ * Only valid while the BLS block runs in measured mode.
+ */
+static void rkisp2_stats_get_bls(struct rkisp2_stats *stats,
+				 struct v4l2_isp_buffer *pbuf)
+{
+	static const unsigned int meas_regs[4] = {
+		ISP3X_BLS_A_MEASURED, ISP3X_BLS_B_MEASURED,
+		ISP3X_BLS_C_MEASURED, ISP3X_BLS_D_MEASURED,
+	};
+	/* Position (A=0 .. D=3) of the R, Gr, Gb and B pixels. */
+	static const u8 color_pos[][4] = {
+		[RKISP2_RAW_RGGB] = { 0, 1, 2, 3 },
+		[RKISP2_RAW_GRBG] = { 1, 0, 3, 2 },
+		[RKISP2_RAW_GBRG] = { 2, 3, 0, 1 },
+		[RKISP2_RAW_BGGR] = { 3, 2, 1, 0 },
+	};
+	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	union rkisp2_stats_block *block;
+	struct rkisp2_stats_bls *bls;
+	u32 meas[4] = { };
+	const u8 *pos;
+	unsigned int i, core;
+	u32 ctrl;
+
+	block = rkisp2_init_stats_block(rkisp2, pbuf, RKISP2_STATS_BLOCK_BLS);
+	if (IS_ERR(block))
+		return;
+
+	bls = &block->bls;
+
+	ctrl = rkisp2_read(rkisp2, ISP3X_BLS_CTRL);
+	if ((ctrl & (ISP_BLS_ENA | ISP_BLS_MODE_MEASURED)) !=
+	    (ISP_BLS_ENA | ISP_BLS_MODE_MEASURED))
+		return;
+
+	/* Each core measured its half of the windows: take the mean. */
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++)
+		for (i = 0; i < ARRAY_SIZE(meas); i++)
+			meas[i] += rkisp2_read_core(rkisp2, core,
+						    meas_regs[i]) & 0xffff;
+	for (i = 0; i < ARRAY_SIZE(meas); i++)
+		meas[i] /= rkisp2_num_cores(rkisp2);
+
+	if (rkisp2->params.raw_type < ARRAY_SIZE(color_pos))
+		pos = color_pos[rkisp2->params.raw_type];
+	else
+		pos = color_pos[RKISP2_RAW_RGGB];
+
+	bls->meas_r = meas[pos[0]];
+	bls->meas_gr = meas[pos[1]];
+	bls->meas_gb = meas[pos[2]];
+	bls->meas_b = meas[pos[3]];
+	bls->done = 1;
+}
+
 /* This is always called in an intterupt context */
 static struct rkisp2_buffer *rkisp2_stats_get_buf(struct rkisp2_stats *stats)
 {
@@ -479,6 +539,8 @@ static void rkisp2_stats_send_measurement_3a(struct rkisp2_stats *stats, u32 sta
 	rkisp2_stats_get_hist(stats, status, cur_stat_buf);
 
 	rkisp2_stats_get_rawawb(stats, status, cur_stat_buf);
+
+	rkisp2_stats_get_bls(stats, cur_stat_buf);
 
 	rkisp2_write(stats->rkisp2, ISP_ISP3A_ICR, stats->icr);
 

@@ -158,6 +158,28 @@ rkisp2_params_block_types_info[] = {
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
 	      ARRAY_SIZE(rkisp2_params_block_types_info));
 
+/* The image-effect uAPI numbers are V4L2_COLORFX_* (7.3 v4l2-controls.h). */
+static_assert(RKISP2_IE_EFFECT_BW == V4L2_COLORFX_BW);
+static_assert(RKISP2_IE_EFFECT_SEPIA == V4L2_COLORFX_SEPIA);
+static_assert(RKISP2_IE_EFFECT_NEGATIVE == V4L2_COLORFX_NEGATIVE);
+static_assert(RKISP2_IE_EFFECT_EMBOSS == V4L2_COLORFX_EMBOSS);
+static_assert(RKISP2_IE_EFFECT_SKETCH == V4L2_COLORFX_SKETCH);
+static_assert(RKISP2_IE_EFFECT_AQUA == V4L2_COLORFX_AQUA);
+static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
+
+/*
+ * Gain consumers the gain handler passes through to ISP3X_GAIN_CTRL. A bit
+ * joins this mask in the phase that adds (or wires) its module: LSC, DRC,
+ * dehaze and 3D LUT in phase 2, Bayer 3DNR with its DMA buffers, HDR merge
+ * only once two exposures reach the ISP. Until then the bit is ignored.
+ *
+ * LDCH has no GAIN_CTRL bit. Vendor keeps gain and LDCH exclusive: gain
+ * refuses to enable while LDCH is on (checked in rkisp2_params_gain()), and
+ * the LDCH handler, when it arrives, must refuse to enable while
+ * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
+ */
+#define RKISP2_GAIN_SUPPORTED	0U
+
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
 {
@@ -176,6 +198,35 @@ rkisp2_param_clear_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
 	rkisp2_write(params->rkisp2, reg, val & ~bit_mask);
 }
 
+/*
+ * Program one BLS measure window. The struct gives a full-frame window; in
+ * dual-ISP mode each core gets its half (rkisp2_unite_window()). The stop
+ * registers take the end coordinate, as in vendor isp_bls_config().
+ */
+static void rkisp2_params_bls_window(struct rkisp2_params *params,
+				     const struct rkisp2_isp_window *win,
+				     u32 h_start, u32 h_stop,
+				     u32 v_start, u32 v_stop)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int core;
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		u32 h_size = win->h_size;
+		u32 h_offs = win->h_offs;
+
+		if (rkisp2_is_unite(rkisp2))
+			rkisp2_unite_window(core, h_size, h_offs,
+					    &h_size, &h_offs);
+
+		rkisp2_write_core(rkisp2, core, h_start, h_offs);
+		rkisp2_write_core(rkisp2, core, h_stop, h_offs + h_size);
+		rkisp2_write_core(rkisp2, core, v_start, win->v_offs);
+		rkisp2_write_core(rkisp2, core, v_stop,
+				  win->v_offs + win->v_size);
+	}
+}
+
 static void rkisp2_params_bls(struct rkisp2_params *params,
 			      union rkisp2_params_block block)
 {
@@ -192,9 +243,21 @@ static void rkisp2_params_bls(struct rkisp2_params *params,
 
 	control = ISP_BLS_ENA;
 
-	if (!arg->enable_auto) {
-		/* TODO plumb BLS1 */
+	/*
+	 * Our fixed values are Bayer positions (A/B/C/D), so both
+	 * subtractors are written straight through. Vendor isp_bls_config()
+	 * swizzles R/Gr/Gb/B onto A/B/C/D from the Bayer pattern because
+	 * rkaiq sends colors; do not copy that here.
+	 */
+	if (arg->bls1_en) {
+		rkisp2_write(params->rkisp2, ISP_BLS1_A_FIXED, arg->bls1_fixed_val.a);
+		rkisp2_write(params->rkisp2, ISP_BLS1_B_FIXED, arg->bls1_fixed_val.b);
+		rkisp2_write(params->rkisp2, ISP_BLS1_C_FIXED, arg->bls1_fixed_val.c);
+		rkisp2_write(params->rkisp2, ISP_BLS1_D_FIXED, arg->bls1_fixed_val.d);
+		control |= ISP_BLS_BLS1_EN;
+	}
 
+	if (!arg->enable_auto) {
 		rkisp2_write(params->rkisp2, ISP_BLS_A_FIXED, arg->bls_fixed_val.a);
 		rkisp2_write(params->rkisp2, ISP_BLS_B_FIXED, arg->bls_fixed_val.b);
 		rkisp2_write(params->rkisp2, ISP_BLS_C_FIXED, arg->bls_fixed_val.c);
@@ -206,26 +269,16 @@ static void rkisp2_params_bls(struct rkisp2_params *params,
 	}
 
 	if (arg->enabled_windows & BIT(1)) {
-		rkisp2_write(params->rkisp2, ISP_BLS_H2_START,
-			     arg->bls_window2.h_offs);
-		rkisp2_write(params->rkisp2, ISP_BLS_H2_STOP,
-			     arg->bls_window2.h_size);
-		rkisp2_write(params->rkisp2, ISP_BLS_V2_START,
-			     arg->bls_window2.v_offs);
-		rkisp2_write(params->rkisp2, ISP_BLS_V2_STOP,
-			     arg->bls_window2.v_size);
+		rkisp2_params_bls_window(params, &arg->bls_window2,
+					 ISP_BLS_H2_START, ISP_BLS_H2_STOP,
+					 ISP_BLS_V2_START, ISP_BLS_V2_STOP);
 		control |= ISP_BLS_WINDOW_2;
 	}
 
 	if (arg->enabled_windows & BIT(0)) {
-		rkisp2_write(params->rkisp2, ISP_BLS_H1_START,
-			     arg->bls_window1.h_offs);
-		rkisp2_write(params->rkisp2, ISP_BLS_H1_STOP,
-			     arg->bls_window1.h_size);
-		rkisp2_write(params->rkisp2, ISP_BLS_V1_START,
-			     arg->bls_window1.v_offs);
-		rkisp2_write(params->rkisp2, ISP_BLS_V1_STOP,
-			     arg->bls_window1.v_size);
+		rkisp2_params_bls_window(params, &arg->bls_window1,
+					 ISP_BLS_H1_START, ISP_BLS_H1_STOP,
+					 ISP_BLS_V1_START, ISP_BLS_V1_STOP);
 		control |= ISP_BLS_WINDOW_1;
 	}
 
@@ -290,11 +343,32 @@ static void rkisp2_params_csm(struct rkisp2_params *params,
 	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return;
 
-	for (i = 0; i < 3; i++)
-		for (j = 0; j < 3; j++)
+	/*
+	 * Vendor isp_csm_config() packs the Y and C offsets into the first
+	 * coefficient register. Zero offsets are written when the fields are
+	 * zero, which is also what writing the bare coefficient did before.
+	 */
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 3; j++) {
+			u32 val = arg->coeff[i][j] & 0x1ff;
+
+			if (k == 0)
+				val |= (arg->y_offset & 0x3f) << 24 |
+				       (arg->c_offset & 0xff) << 16;
 			rkisp2_write(params->rkisp2,
-				     RKISP2_CIF_ISP_CC_COEFF_0 + 4 * k++,
-				     arg->coeff[i][j]);
+				     RKISP2_CIF_ISP_CC_COEFF_0 + 4 * k++, val);
+		}
+	}
+
+	/*
+	 * Vendor always sets both full-range bits here. Stream start follows
+	 * the source pad instead (rkisp2_config_isp()), so only override that
+	 * when asked.
+	 */
+	if (arg->full_range)
+		rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
+				      RKISP2_CIF_ISP_CTRL_ISP_CSM_Y_FULL_ENA |
+				      RKISP2_CIF_ISP_CTRL_ISP_CSM_C_FULL_ENA);
 }
 
 static void rkisp2_params_ccm(struct rkisp2_params *params,
@@ -363,9 +437,13 @@ static void rkisp2_params_goc(struct rkisp2_params *params,
 
 	rkisp2_write(params->rkisp2, ISP3X_GAMMA_OUT_OFFSET, arg->offset);
 
+	/*
+	 * Bit 1 (equ_segm) and bit 2 (finalx4_dense_en) are independent, as
+	 * in vendor isp_goc_config().
+	 */
 	if (arg->mode == RKISP2_ISP_GOC_MODE_EQUIDISTANT)
-		control = ISP3X_GAMMA_OUT_CTRL_MODE_EQUIDISTANT;
-	if (arg->mode == RKISP2_ISP_GOC_SEGMENTS_48)
+		control |= ISP3X_GAMMA_OUT_CTRL_MODE_EQUIDISTANT;
+	if (arg->segments == RKISP2_ISP_GOC_SEGMENTS_48)
 		control |= ISP3X_GAMMA_OUT_CTRL_SEGMENTS_48;
 	control |= ISP3X_GAMMA_OUT_CTRL_EN;
 	rkisp2_write(params->rkisp2, ISP3X_GAMMA_OUT_CTRL, control);
@@ -476,7 +554,15 @@ static void rkisp2_params_lsc(struct rkisp2_params *params,
 	data = 0;
 	if (arg->window_mode)
 		data |= ISP3X_LSC_SECTOR_16X16;
-	/* TODO plumb the rest of the ctrl fields */
+	/*
+	 * Vendor isp_lsc_config() sets the pre-read start mode whenever the
+	 * ISP is not a single device, which on RK3588 means unite. The other
+	 * ctrl bits have no ISP30 config field. Clearing gain bit 8 on LSC
+	 * disable (vendor isp_lsc_enable()) waits until the gain handler
+	 * accepts RKISP2_GAIN_LSC.
+	 */
+	if (rkisp2_is_unite(rkisp2))
+		data |= ISP3X_LSC_PRE_RD_ST_MODE;
 	data |= ISP3X_LSC_CTRL_EN;
 
 	rkisp2_param_set_bits(params, ISP3X_LSC_CTRL, data);
@@ -666,6 +752,12 @@ static void rkisp2_params_ae_lite(struct rkisp2_params *params,
 				  ISP3X_RAWAE_LITE_V(arg->meas_window.v_offs));
 	}
 
+	/* Tap select, as in vendor isp_rawaelite_config(). 0 is the reset tap. */
+	control = rkisp2_read(params->rkisp2, ISP3X_VI_ISP_PATH);
+	control &= ~ISP3X_RAWAE012_SEL(3);
+	control |= ISP3X_RAWAE012_SEL(arg->rawae_sel);
+	rkisp2_write(params->rkisp2, ISP3X_VI_ISP_PATH, control);
+
 	control = arg->window_num ? ISP3X_RAWAE_LITE_WNDNUM : 0;
 	control |= ISP3X_RAWAE_LITE_EN;
 
@@ -749,7 +841,7 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 				   union rkisp2_params_block block)
 {
 	const struct rkisp2_params_hist_big *arg = block.hist_big;
-	unsigned int i, core, reg_base, ctrl;
+	unsigned int i, core, reg_base, ctrl, n_cols;
 	u32 control;
 
 	switch (block.header->type) {
@@ -778,6 +870,9 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return;
 
+	/* window_num 0 and 1 are a 5x5 grid, 2 and 3 a 15x15 grid. */
+	n_cols = (arg->window_num & ISP_RAWHIST_BIG_CTRL_WND_MASK) >= 2 ? 15 : 5;
+
 	rkisp2_write(params->rkisp2, reg_base + ISP_RAWHIST_BIG_RAW2Y_CC,
 		     ISP_RAWHIST_RAW2Y_CC_RCC(arg->coeffs.r) |
 		     ISP_RAWHIST_RAW2Y_CC_GCC(arg->coeffs.g) |
@@ -801,20 +896,31 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 				  ISP_RAWHIST_V_OFFS(arg->meas_window.v_offs));
 
 		/*
-		 * TODO check if the other weights are programmed in the
-		 * registers after the bins, or if it's sequential write
+		 * WEIGHT_BASE is a write port, not 16 registers: vendor
+		 * isp_rawhstbig_cfg_sram() writes all 45 words (225 weights,
+		 * 5 per word) to the same address. The grid in the SRAM is
+		 * always 15 columns wide; a 5x5 grid fills the top-left
+		 * corner and the rest is zero. Offsets 0x44..0x7c that the
+		 * old loop wrote are not weight registers, and weights 80..224
+		 * were never written.
 		 */
-		for (i = 0; i < 16; i++) {
+		for (i = 0; i < RKISP2_ISP_HIST_WEIGHT_GRIDS_SIZE_BIG / 5; i++) {
 			u8 w[5];
 			unsigned int j;
 
-			for (j = 0; j < 5; j++)
-				w[j] = rkisp2_hist_weight(params->rkisp2, core,
+			for (j = 0; j < 5; j++) {
+				unsigned int n = 5 * i + j;
+				unsigned int row = n / 15, col = n % 15;
+
+				w[j] = row < n_cols && col < n_cols ?
+				       rkisp2_hist_weight(params->rkisp2, core,
 							  arg->weights,
-							  5 * i + j, 15);
+							  row * n_cols + col,
+							  n_cols) : 0;
+			}
 
 			rkisp2_write_core(params->rkisp2, core,
-					  reg_base + ISP_RAWHIST_BIG_WEIGHT_BASE + 4 * i,
+					  reg_base + ISP_RAWHIST_BIG_WEIGHT_BASE,
 					  ISP_RAWHIST_BIG_WEIGHT_WND0(w[0]) |
 					  ISP_RAWHIST_BIG_WEIGHT_WND1(w[1]) |
 					  ISP_RAWHIST_BIG_WEIGHT_WND2(w[2]) |
@@ -983,6 +1089,7 @@ static void rkisp2_params_sdg(struct rkisp2_params *params,
 	}
 
 	/*
+	 * One __u16 sample per register, as in vendor isp_sdg_config().
 	 * Always program the tables, but only turn degamma on when asked.
 	 * Vendor ISP30 loads the linear default tables with GAMMA_IN_ENA
 	 * clear, so a present block without ENABLE leaves the bit alone.
@@ -1125,22 +1232,26 @@ static void rkisp2_params_cgc(struct rkisp2_params *params,
 	params->quantization = arg->yuv_limit ? V4L2_QUANTIZATION_LIM_RANGE :
 						V4L2_QUANTIZATION_FULL_RANGE;
 
+	/*
+	 * Vendor isp_cgc_config(): the CGC limit bit is always cleared and
+	 * limited range is applied through CPROC instead ("cproc limit
+	 * replace cgc limit config").
+	 */
 	val = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL0);
 	val &= ~(ISP3X_SW_CGC_YUV_LIMIT | ISP3X_SW_CGC_RATIO_EN);
 	if (arg->ratio_en)
 		val |= ISP3X_SW_CGC_RATIO_EN;
-	if (arg->yuv_limit)
-		val |= ISP3X_SW_CGC_YUV_LIMIT;
 	rkisp2_write(params->rkisp2, ISP3X_ISP_CTRL0, val);
 
 	/*
-	 * Vendor ISP30 writes the CPROC range here and leaves the enable
-	 * bit to the CPROC block. Do not force the block on.
+	 * Limited range replaces CPROC_CTRL with enable plus Y-in full
+	 * range, which turns CPROC on even without a CPROC block. Full range
+	 * only adds the three full-range bits and keeps the enable as it is.
 	 */
 	cproc_ctrl = rkisp2_read(params->rkisp2, ISP3X_CPROC_CTRL);
-	cproc_ctrl &= RKISP2_CIF_C_PROC_CTR_ENABLE;
 	if (arg->yuv_limit)
-		cproc_ctrl |= RKISP2_CIF_C_PROC_YIN_FULL;
+		cproc_ctrl = RKISP2_CIF_C_PROC_CTR_ENABLE |
+			     RKISP2_CIF_C_PROC_YIN_FULL;
 	else
 		cproc_ctrl |= RKISP2_CIF_C_PROC_YOUT_FULL |
 			      RKISP2_CIF_C_PROC_YIN_FULL |
@@ -1175,11 +1286,25 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 	rkisp2_write(params->rkisp2, ISP3X_GAIN_G1_G2,
 		     RKISP2_CIF_ISP_PACK_2SHORT(arg->g1, arg->g2));
 
-	ctrl = arg->consumers & (RKISP2_GAIN_HDRMGE | RKISP2_GAIN_BAY3D |
-				 RKISP2_GAIN_LSC | RKISP2_GAIN_DRC |
-				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT);
+	/*
+	 * Keep only consumers whose module handler is in the driver and
+	 * whose gain path is wired (see RKISP2_GAIN_SUPPORTED). Nothing
+	 * outside the RKISP2_GAIN_* bits is ever set, so no bit the vendor
+	 * uses for another module can come from userspace.
+	 */
+	ctrl = arg->consumers & RKISP2_GAIN_SUPPORTED;
+
+	/*
+	 * Vendor isp_gain_enable() refuses to enable gain while LDCH is on
+	 * ("gain will affect ldch"). No LDCH handler exists yet, but match
+	 * it so the pair stays exclusive.
+	 */
+	if (ctrl && (rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) &
+		     ISP3X_MODULE_EN))
+		ctrl = 0;
+
 	if (ctrl)
-		ctrl |= BIT(0);
+		ctrl |= ISP3X_MODULE_EN;
 	/*
 	 * A vendor ISP30 stream reads GAIN_CTRL as 0x80000111: bit 31 is set
 	 * on top of EN|BAY3D|LSC. It is unknown whether bit 31 is a writeable

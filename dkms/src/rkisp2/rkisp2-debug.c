@@ -30,8 +30,11 @@ struct rkisp2_debug_register {
 	RKISP2_CIF_##name, RKISP2_CIF_##name##_SHD, #name \
 }
 
+/* An ISP3X_<name> register, printed without the prefix. */
+#define RKISP2_DEBUG_REG3X(name)	{ ISP3X_##name, 0, #name }
+
 /* Keep this up-to-date when adding new registers. */
-#define RKISP2_MAX_REG_LENGTH		21
+#define RKISP2_MAX_REG_LENGTH		24
 
 static int rkisp2_debug_dump_regs(struct rkisp2_device *rkisp2,
 				  struct seq_file *m, unsigned int offset,
@@ -95,6 +98,30 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_SHD_REG(ISP_IS_V_OFFS),
 		RKISP2_DEBUG_SHD_REG(ISP_IS_H_SIZE),
 		RKISP2_DEBUG_SHD_REG(ISP_IS_V_SIZE),
+		/*
+		 * Phase 0 blocks. ISP_CTRL above carries the sensor degamma
+		 * enable (bit 6), the CSM full-range bits (13, 14) and CGC
+		 * (bit 28 YUV limit, bit 29 ratio).
+		 */
+		RKISP2_DEBUG_REG3X(DEBAYER_CONTROL),
+		RKISP2_DEBUG_REG3X(DEBAYER_G_INTERP),
+		RKISP2_DEBUG_REG3X(DEBAYER_G_INTERP_FILTER1),
+		RKISP2_DEBUG_REG3X(DEBAYER_G_INTERP_FILTER2),
+		RKISP2_DEBUG_REG3X(DEBAYER_OFFSET),
+		RKISP2_DEBUG_REG3X(DEBAYER_C_FILTER),
+		RKISP2_DEBUG_REG3X(ISP_GAMMA_DX_LO),
+		RKISP2_DEBUG_REG3X(ISP_GAMMA_DX_HI),
+		RKISP2_DEBUG_REG3X(ISP_GAMMA_R_Y_0),
+		RKISP2_DEBUG_REG3X(ISP_GAMMA_G_Y_0),
+		RKISP2_DEBUG_REG3X(ISP_GAMMA_B_Y_0),
+		RKISP2_DEBUG_REG3X(CPROC_CTRL),
+		RKISP2_DEBUG_REG3X(IMG_EFF_CTRL),
+		RKISP2_DEBUG_REG3X(IMG_EFF_CTRL_SHD),
+		RKISP2_DEBUG_REG3X(IMG_EFF_COLOR_SEL),
+		RKISP2_DEBUG_REG3X(IMG_EFF_TINT),
+		RKISP2_DEBUG_REG3X(GAIN_CTRL),
+		RKISP2_DEBUG_REG3X(GAIN_G0),
+		RKISP2_DEBUG_REG3X(GAIN_G1_G2),
 		{ /* Sentinel */ },
 	};
 	struct rkisp2_device *rkisp2 = m->private;
