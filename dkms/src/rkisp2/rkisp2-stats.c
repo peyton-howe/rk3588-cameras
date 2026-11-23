@@ -40,6 +40,7 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(RAWAWB, rawawb),
 	RKISP2_STATS_BLOCK_INFO(RAWAE1, ae_big),
 	RKISP2_STATS_BLOCK_INFO(RAWAE2, ae_big),
+	RKISP2_STATS_BLOCK_INFO(RAWAE3, ae_big),
 };
 
 /*
@@ -605,6 +606,8 @@ static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
 		  ISP2X_3A_RAWAE_CH1, RKISP2_MEAS_RAWAE1 },
 		{ RKISP2_STATS_BLOCK_RAWAE2, ISP3X_RAWAE_BIG3_BASE,
 		  ISP2X_3A_RAWAE_CH2, RKISP2_MEAS_RAWAE2 },
+		{ RKISP2_STATS_BLOCK_RAWAE3, ISP3X_RAWAE_BIG1_BASE,
+		  ISP2X_3A_RAWAE_BIG, RKISP2_MEAS_RAWAE3 },
 	};
 	struct rkisp2_device *rkisp2 = stats->rkisp2;
 	union rkisp2_stats_block *block;

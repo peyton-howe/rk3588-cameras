@@ -176,6 +176,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAWB, rawawb, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE1, ae_big, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE2, ae_big, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE3, ae_big, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -211,6 +212,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(RAWAWB, rawawb),
 	RKISP2_PARAMS_BLOCK_INFO(RAWAE1, ae_big),
 	RKISP2_PARAMS_BLOCK_INFO(RAWAE2, ae_big),
+	RKISP2_PARAMS_BLOCK_INFO(RAWAE3, ae_big),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -2609,11 +2611,18 @@ rkisp2_params_ae_big_engine(unsigned int type)
 		false,
 	};
 
+	static const struct rkisp2_ae_big_engine rawae3 = {
+		ISP3X_RAWAE_BIG1_BASE, ISP2X_3A_RAWAE_BIG, RKISP2_MEAS_RAWAE3,
+		true,
+	};
+
 	switch (type) {
 	case RKISP2_PARAMS_BLOCK_RAWAE1:
 		return &rawae1;
 	case RKISP2_PARAMS_BLOCK_RAWAE2:
 		return &rawae2;
+	case RKISP2_PARAMS_BLOCK_RAWAE3:
+		return &rawae3;
 	default:
 		return NULL;
 	}
