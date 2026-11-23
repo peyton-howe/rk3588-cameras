@@ -244,6 +244,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_BAYNR: Bayer 2D noise reduction
  * @RKISP2_PARAMS_BLOCK_YNR: Luma noise reduction
  * @RKISP2_PARAMS_BLOCK_CNR: Chroma noise reduction
+ * @RKISP2_PARAMS_BLOCK_SHARP: Sharpening
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -270,6 +271,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BAYNR,
 	RKISP2_PARAMS_BLOCK_YNR,
 	RKISP2_PARAMS_BLOCK_CNR,
+	RKISP2_PARAMS_BLOCK_SHARP,
 };
 
 /**
@@ -1357,6 +1359,58 @@ struct rkisp2_params_cnr {
 	__u8 reserved[6];
 } __attribute__((aligned(8)));
 
+#define RKISP2_SHARP_X_NUM		7
+#define RKISP2_SHARP_Y_NUM		8
+#define RKISP2_SHARP_GAUS_COEF_NUM	6
+
+/**
+ * struct rkisp2_params_sharp - Sharpening (SHARP)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_SHARP`.
+ * Fields are those vendor isp_sharp_config() writes (isp3x_sharp_cfg).
+ * @sharp_ratio 0 makes the module pass the image through unsharpened.
+ *
+ * @header: The RkISP2 parameters block header
+ * @pbf_sigma_inv: Pre bilateral filter inverse sigmas, 10 bits each
+ * @bf_sigma_inv: Bilateral filter inverse sigmas, 10 bits each
+ * @ehf_th: Edge high-frequency thresholds, 10 bits each
+ * @clip_hf: High-frequency clip curve, 10 bits each
+ * @bypass: Module bypass, 1 bit
+ * @center_mode: Center mode, 1 bit
+ * @exgain_bypass: External (GAIN block) gain bypass, 1 bit
+ * @pbf_ratio: Pre bilateral filter ratio, 8 bits
+ * @gaus_ratio: Gauss filter ratio, 8 bits
+ * @bf_ratio: Bilateral filter ratio, 8 bits
+ * @sharp_ratio: Sharpening ratio, 8 bits
+ * @luma_dx: Luma curve x steps (log2), 4 bits each
+ * @bf_sigma_shift: Bilateral filter sigma shift, 4 bits
+ * @pbf_sigma_shift: Pre bilateral filter sigma shift, 4 bits
+ * @pbf_coef: Pre bilateral filter coefficients 0 to 2, 8 bits
+ * @bf_coef: Bilateral filter coefficients 0 to 2, 8 bits
+ * @gaus_coef: Gauss filter coefficients 0 to 5, 8 bits
+ */
+struct rkisp2_params_sharp {
+	struct v4l2_isp_params_block_header header;
+	__u16 pbf_sigma_inv[RKISP2_SHARP_Y_NUM];
+	__u16 bf_sigma_inv[RKISP2_SHARP_Y_NUM];
+	__u16 ehf_th[RKISP2_SHARP_Y_NUM];
+	__u16 clip_hf[RKISP2_SHARP_Y_NUM];
+	__u8 bypass;
+	__u8 center_mode;
+	__u8 exgain_bypass;
+	__u8 pbf_ratio;
+	__u8 gaus_ratio;
+	__u8 bf_ratio;
+	__u8 sharp_ratio;
+	__u8 luma_dx[RKISP2_SHARP_X_NUM];
+	__u8 bf_sigma_shift;
+	__u8 pbf_sigma_shift;
+	__u8 pbf_coef[3];
+	__u8 bf_coef[3];
+	__u8 gaus_coef[RKISP2_SHARP_GAUS_COEF_NUM];
+	__u8 reserved[4];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1379,6 +1433,7 @@ struct rkisp2_params_cnr {
 	sizeof(struct rkisp2_params_gic)			+\
 	sizeof(struct rkisp2_params_baynr)			+\
 	sizeof(struct rkisp2_params_ynr)			+\
-	sizeof(struct rkisp2_params_cnr))
+	sizeof(struct rkisp2_params_cnr)			+\
+	sizeof(struct rkisp2_params_sharp))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

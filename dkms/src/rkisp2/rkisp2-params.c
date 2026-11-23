@@ -62,6 +62,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_baynr *baynr;
 	const struct rkisp2_params_ynr *ynr;
 	const struct rkisp2_params_cnr *cnr;
+	const struct rkisp2_params_sharp *sharp;
 	const __u8 *data;
 };
 
@@ -109,6 +110,8 @@ static void rkisp2_params_ynr(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_cnr(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
+static void rkisp2_params_sharp(struct rkisp2_params *params,
+				union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -150,6 +153,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAYNR, baynr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(YNR, ynr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CNR, cnr, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(SHARP, sharp, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -178,6 +182,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(BAYNR, baynr),
 	RKISP2_PARAMS_BLOCK_INFO(YNR, ynr),
 	RKISP2_PARAMS_BLOCK_INFO(CNR, cnr),
+	RKISP2_PARAMS_BLOCK_INFO(SHARP, sharp),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -189,6 +194,7 @@ static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_baynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_cnr) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_sharp) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -1873,6 +1879,85 @@ static void rkisp2_params_cnr(struct rkisp2_params *params,
 				      ISP3X_CNR_FST_FRAME);
 
 	rkisp2_params_cnr_gain_fallback(params);
+}
+
+/* Three 10-bit values per register, the way vendor packs the 8-entry curves. */
+static u32 rkisp2_params_pack_10x3(u16 a, u16 b, u16 c)
+{
+	return (c & 0x3ff) << 20 | (b & 0x3ff) << 10 | (a & 0x3ff);
+}
+
+/*
+ * Write one 8-entry curve of 10-bit values into three registers (3, 3, 2),
+ * as vendor isp_sharp_config() does.
+ */
+static void rkisp2_params_sharp_curve(struct rkisp2_device *rkisp2, u32 reg,
+				      const __u16 *v)
+{
+	rkisp2_write(rkisp2, reg, rkisp2_params_pack_10x3(v[0], v[1], v[2]));
+	rkisp2_write(rkisp2, reg + 4, rkisp2_params_pack_10x3(v[3], v[4], v[5]));
+	rkisp2_write(rkisp2, reg + 8, rkisp2_params_pack_10x3(v[6], v[7], 0));
+}
+
+/*
+ * Sharpen. Vendor isp_sharp_config() writes SHARP_EN (keeping the enable
+ * bit) and the coefficients; isp_sharp_enable() sets or clears the enable
+ * bit. Disable clears only that bit.
+ */
+static void rkisp2_params_sharp(struct rkisp2_params *params,
+				union rkisp2_params_block block)
+{
+	const struct rkisp2_params_sharp *arg = block.sharp;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int i;
+	u32 val;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_SHARP_EN,
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_SHARP_RATIO,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->pbf_ratio, arg->gaus_ratio,
+					       arg->bf_ratio, arg->sharp_ratio));
+
+	val = 0;
+	for (i = 0; i < RKISP2_SHARP_X_NUM; i++)
+		val |= (arg->luma_dx[i] & 0xf) << (4 * i);
+	rkisp2_write(rkisp2, ISP3X_SHARP_LUMA_DX, val);
+
+	rkisp2_params_sharp_curve(rkisp2, ISP3X_SHARP_PBF_SIGMA_INV_0,
+				  arg->pbf_sigma_inv);
+	rkisp2_params_sharp_curve(rkisp2, ISP3X_SHARP_BF_SIGMA_INV_0,
+				  arg->bf_sigma_inv);
+	rkisp2_write(rkisp2, ISP3X_SHARP_SIGMA_SHIFT,
+		     (arg->bf_sigma_shift & 0xf) << 4 |
+		     (arg->pbf_sigma_shift & 0xf));
+	rkisp2_params_sharp_curve(rkisp2, ISP3X_SHARP_EHF_TH_0, arg->ehf_th);
+	rkisp2_params_sharp_curve(rkisp2, ISP3X_SHARP_CLIP_HF_0, arg->clip_hf);
+
+	rkisp2_write(rkisp2, ISP3X_SHARP_PBF_COEF,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->pbf_coef[0], arg->pbf_coef[1],
+					       arg->pbf_coef[2], 0));
+	rkisp2_write(rkisp2, ISP3X_SHARP_BF_COEF,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->bf_coef[0], arg->bf_coef[1],
+					       arg->bf_coef[2], 0));
+	rkisp2_write(rkisp2, ISP3X_SHARP_GAUS_COEF0,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->gaus_coef[0], arg->gaus_coef[1],
+					       arg->gaus_coef[2], 0));
+	rkisp2_write(rkisp2, ISP3X_SHARP_GAUS_COEF1,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->gaus_coef[3], arg->gaus_coef[4],
+					       arg->gaus_coef[5], 0));
+
+	val = (arg->bypass & 0x1) << 1 |
+	      (arg->center_mode & 0x1) << 2 |
+	      (arg->exgain_bypass & 0x1) << 3 |
+	      ISP3X_MODULE_EN;
+	rkisp2_write(rkisp2, ISP3X_SHARP_EN, val);
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,
