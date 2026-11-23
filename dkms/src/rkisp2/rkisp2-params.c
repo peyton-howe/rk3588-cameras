@@ -63,6 +63,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_ynr *ynr;
 	const struct rkisp2_params_cnr *cnr;
 	const struct rkisp2_params_sharp *sharp;
+	const struct rkisp2_params_drc *drc;
 	const __u8 *data;
 };
 
@@ -112,6 +113,8 @@ static void rkisp2_params_cnr(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_sharp(struct rkisp2_params *params,
 				union rkisp2_params_block block);
+static void rkisp2_params_drc(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -154,6 +157,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(YNR, ynr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CNR, cnr, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(SHARP, sharp, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DRC, drc, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -183,6 +187,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(YNR, ynr),
 	RKISP2_PARAMS_BLOCK_INFO(CNR, cnr),
 	RKISP2_PARAMS_BLOCK_INFO(SHARP, sharp),
+	RKISP2_PARAMS_BLOCK_INFO(DRC, drc),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -195,6 +200,7 @@ static_assert(sizeof(struct rkisp2_params_baynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ynr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_cnr) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_sharp) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_drc) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -221,7 +227,7 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * the LDCH handler, when it arrives, must refuse to enable while
  * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
  */
-#define RKISP2_GAIN_SUPPORTED	RKISP2_GAIN_LSC
+#define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC)
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -1958,6 +1964,93 @@ static void rkisp2_params_sharp(struct rkisp2_params *params,
 	      (arg->exgain_bypass & 0x1) << 3 |
 	      ISP3X_MODULE_EN;
 	rkisp2_write(rkisp2, ISP3X_SHARP_EN, val);
+}
+
+/* A 17-point curve of 16-bit values: two per register, the last half used. */
+static void rkisp2_params_curve17(struct rkisp2_device *rkisp2, u32 reg,
+				  const __u16 *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 8; i++)
+		rkisp2_write(rkisp2, reg + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(v[2 * i], v[2 * i + 1]));
+	rkisp2_write(rkisp2, reg + 4 * i, v[2 * i]);
+}
+
+/*
+ * DRC. Vendor isp_hdrdrc_config() writes the coefficients and curves;
+ * isp_hdrdrc_enable() sets the CTRL0 enable bit and ISP3X_ADRC_FST_FRAME
+ * when the module was off, and on disable (when it was on) writes CTRL0 = 0
+ * and clears the DRC bit of ISP3X_GAIN_CTRL. No statistics or temporal
+ * write-back here (phase 4).
+ */
+static void rkisp2_params_drc(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_drc *arg = block.drc;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 val;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		if (rkisp2_read(rkisp2, ISP3X_DRC_CTRL0) & ISP3X_MODULE_EN) {
+			rkisp2_write(rkisp2, ISP3X_DRC_CTRL0, 0);
+			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
+						RKISP2_GAIN_DRC);
+		}
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	val = (arg->offset_pow2 & 0xf) << 28 |
+	      (arg->compres_scl & 0x1fff) << 14 |
+	      (arg->position & 0x3fff);
+	rkisp2_write(rkisp2, ISP3X_DRC_CTRL1, val);
+
+	val = (u32)arg->delta_scalein << 24 |
+	      (arg->hpdetail_ratio & 0xfff) << 12 |
+	      (arg->lpdetail_ratio & 0xfff);
+	rkisp2_write(rkisp2, ISP3X_DRC_LPRATIO, val);
+
+	rkisp2_write(rkisp2, ISP3X_DRC_EXPLRATIO,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->bilat_wt_off, 0,
+					       arg->weipre_frame,
+					       arg->weicur_pix));
+
+	val = (u32)arg->force_sgm_inv0 << 16 |
+	      arg->motion_scl << 8 |
+	      arg->edge_scl;
+	rkisp2_write(rkisp2, ISP3X_DRC_SIGMA, val);
+
+	rkisp2_write(rkisp2, ISP3X_DRC_SPACESGM,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->space_sgm_inv0,
+						arg->space_sgm_inv1));
+	rkisp2_write(rkisp2, ISP3X_DRC_RANESGM,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->range_sgm_inv0,
+						arg->range_sgm_inv1));
+
+	val = (arg->weig_bilat & 0x1f) |
+	      (arg->weig_maxl & 0x1f) << 8 |
+	      (arg->bilat_soft_thd & 0x3fff) << 16;
+	if (arg->enable_soft_thd)
+		val |= BIT(31);
+	rkisp2_write(rkisp2, ISP3X_DRC_BILAT, val);
+
+	rkisp2_params_curve17(rkisp2, ISP3X_DRC_GAIN_Y0, arg->gain_y);
+	rkisp2_params_curve17(rkisp2, ISP3X_DRC_COMPRES_Y0, arg->compres_y);
+	rkisp2_params_curve17(rkisp2, ISP3X_DRC_SCALE_Y0, arg->scale_y);
+
+	rkisp2_write(rkisp2, ISP3X_DRC_IIRWG_GAIN,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->min_ogain, arg->iir_weight));
+
+	val = rkisp2_read(rkisp2, ISP3X_DRC_CTRL0);
+	if (!(val & ISP3X_MODULE_EN)) {
+		rkisp2_write(rkisp2, ISP3X_DRC_CTRL0, val | ISP3X_MODULE_EN);
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+				      ISP3X_ADRC_FST_FRAME);
+	}
 }
 
 static void rkisp2_params_configure(struct rkisp2_params *params,

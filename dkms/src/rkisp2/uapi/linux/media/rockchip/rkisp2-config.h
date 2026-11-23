@@ -245,6 +245,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_YNR: Luma noise reduction
  * @RKISP2_PARAMS_BLOCK_CNR: Chroma noise reduction
  * @RKISP2_PARAMS_BLOCK_SHARP: Sharpening
+ * @RKISP2_PARAMS_BLOCK_DRC: Dynamic range compression (tone mapping)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -272,6 +273,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_YNR,
 	RKISP2_PARAMS_BLOCK_CNR,
 	RKISP2_PARAMS_BLOCK_SHARP,
+	RKISP2_PARAMS_BLOCK_DRC,
 };
 
 /**
@@ -857,8 +859,8 @@ struct rkisp2_params_cgc {
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
  * driver when any accepted bit is set. The driver ignores a bit until the
- * consuming module is wired: LSC is accepted; Bayer 3DNR and HDR merge
- * are still ignored.
+ * consuming module is wired: LSC and DRC are accepted; Bayer 3DNR and
+ * HDR merge are still ignored.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)
@@ -1411,6 +1413,81 @@ struct rkisp2_params_sharp {
 	__u8 reserved[4];
 } __attribute__((aligned(8)));
 
+#define RKISP2_DRC_Y_NUM		17
+
+/**
+ * struct rkisp2_params_drc - Dynamic range compression (DRC)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_DRC`.
+ * Fields are those vendor isp_hdrdrc_config() writes (isp3x_drc_cfg).
+ * Vendor's bypass_en and wr_cycle are not here: isp_hdrdrc_config() never
+ * writes them.
+ *
+ * Register programming only. @weipre_frame (the previous-frame weight) and
+ * @iir_weight are written as vendor does, but the frame-to-frame loop has
+ * no statistics or write-back in this driver until phase 4, so treat them
+ * as inert: the first-frame bit set on enable is the only temporal state
+ * the driver manages. Enabling from the disabled state sets
+ * ISP3X_ADRC_FST_FRAME (cleared at the next frame end). Disable writes 0
+ * to DRC_CTRL0 and clears RKISP2_GAIN_DRC in ISP3X_GAIN_CTRL, as vendor
+ * isp_hdrdrc_enable() does.
+ *
+ * @header: The RkISP2 parameters block header
+ * @compres_scl: Compression scale, 13 bits
+ * @position: Position, 14 bits
+ * @hpdetail_ratio: High-pass detail ratio, 12 bits
+ * @lpdetail_ratio: Low-pass detail ratio, 12 bits
+ * @force_sgm_inv0: Forced sigma inverse 0, 16 bits
+ * @space_sgm_inv0: Space sigma inverse 0, 16 bits
+ * @space_sgm_inv1: Space sigma inverse 1, 16 bits
+ * @range_sgm_inv0: Range sigma inverse 0, 16 bits
+ * @range_sgm_inv1: Range sigma inverse 1, 16 bits
+ * @bilat_soft_thd: Bilateral soft threshold, 14 bits
+ * @min_ogain: Minimum output gain, 16 bits
+ * @iir_weight: Temporal IIR weight, 16 bits written (inert until phase 4)
+ * @gain_y: Gain curve, 16 bits each
+ * @compres_y: Compression curve, 16 bits each
+ * @scale_y: Scale curve, 16 bits each
+ * @offset_pow2: Offset power of 2, 4 bits
+ * @delta_scalein: Delta scale in, 8 bits
+ * @bilat_wt_off: Bilateral weight offset, 8 bits
+ * @weipre_frame: Previous-frame weight, 8 bits (inert until phase 4)
+ * @weicur_pix: Current pixel weight, 8 bits
+ * @motion_scl: Motion scale, 8 bits
+ * @edge_scl: Edge scale, 8 bits
+ * @weig_bilat: Bilateral weight, 5 bits
+ * @weig_maxl: Max luma weight, 5 bits
+ * @enable_soft_thd: Bilateral soft threshold enable, 1 bit
+ */
+struct rkisp2_params_drc {
+	struct v4l2_isp_params_block_header header;
+	__u16 compres_scl;
+	__u16 position;
+	__u16 hpdetail_ratio;
+	__u16 lpdetail_ratio;
+	__u16 force_sgm_inv0;
+	__u16 space_sgm_inv0;
+	__u16 space_sgm_inv1;
+	__u16 range_sgm_inv0;
+	__u16 range_sgm_inv1;
+	__u16 bilat_soft_thd;
+	__u16 min_ogain;
+	__u16 iir_weight;
+	__u16 gain_y[RKISP2_DRC_Y_NUM];
+	__u16 compres_y[RKISP2_DRC_Y_NUM];
+	__u16 scale_y[RKISP2_DRC_Y_NUM];
+	__u8 offset_pow2;
+	__u8 delta_scalein;
+	__u8 bilat_wt_off;
+	__u8 weipre_frame;
+	__u8 weicur_pix;
+	__u8 motion_scl;
+	__u8 edge_scl;
+	__u8 weig_bilat;
+	__u8 weig_maxl;
+	__u8 enable_soft_thd;
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1434,6 +1511,7 @@ struct rkisp2_params_sharp {
 	sizeof(struct rkisp2_params_baynr)			+\
 	sizeof(struct rkisp2_params_ynr)			+\
 	sizeof(struct rkisp2_params_cnr)			+\
-	sizeof(struct rkisp2_params_sharp))
+	sizeof(struct rkisp2_params_sharp)			+\
+	sizeof(struct rkisp2_params_drc))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
