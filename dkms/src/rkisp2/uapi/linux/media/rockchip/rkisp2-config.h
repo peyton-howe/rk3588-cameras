@@ -112,6 +112,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
  * @RKISP2_STATS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  * @RKISP2_STATS_BLOCK_RAWAE3: Big AE window 3 (RAWAE_BIG1 registers)
+ * @RKISP2_STATS_BLOCK_RAWAF: Auto focus measure (RAWAF)
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -125,6 +126,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_RAWAE1,
 	RKISP2_STATS_BLOCK_RAWAE2,
 	RKISP2_STATS_BLOCK_RAWAE3,
+	RKISP2_STATS_BLOCK_RAWAF,
 };
 
 /**
@@ -311,13 +313,59 @@ struct rkisp2_stats_ae_big {
 	__u8 reserved;
 };
 
+#define RKISP2_AF_GRID_NUM		225
+
+/**
+ * struct rkisp2_af_cell - focus values of one cell of the AF 15x15 grid
+ *
+ * @v1: First vertical filter focus value
+ * @v2: Second vertical filter focus value
+ * @h1: First horizontal filter focus value
+ * @h2: Second horizontal filter focus value
+ */
+struct rkisp2_af_cell {
+	__u32 v1;
+	__u32 v2;
+	__u32 h1;
+	__u32 h2;
+};
+
+/**
+ * struct rkisp2_stats_af - auto focus measure statistics
+ *
+ * @header: block header (type = RKISP2_STATS_BLOCK_RAWAF)
+ * @int_state: RAWAF_INT_STATE (overflow and line flags)
+ * @afm_sum_b: Focus value sum of window B (RAWAF_SUM_B)
+ * @afm_lum_b: Luma sum of window B (RAWAF_LUM_B)
+ * @highlit_cnt_winb: Highlight pixel count of window B
+ * @cells: Window A, 15x15 grid, row-major, four focus values per cell
+ * @done: Nonzero when the measurement of this frame was read
+ * @reserved: padding
+ *
+ * What vendor rkisp_stats_get_rawaf_meas_reg() reads. In dual-ISP mode
+ * @int_state is the OR of the two cores, the window B sums add up and each
+ * grid cell is the sum of the two half cells that make it up. Present only
+ * while a RKISP2_PARAMS_BLOCK_RAWAF block has the engine on.
+ */
+struct rkisp2_stats_af {
+	struct v4l2_isp_block_header header;
+	__u32 int_state;
+	__u32 afm_sum_b;
+	__u32 afm_lum_b;
+	__u32 highlit_cnt_winb;
+	struct rkisp2_af_cell cells[RKISP2_AF_GRID_NUM];
+	__u8 done;
+	__u8 reserved[7];
+};
+
 #define RKISP2_STATS_MAX_SIZE					\
 	(sizeof(struct rkisp2_stats_ae_lite)			+\
 	sizeof(struct rkisp2_stats_hist) * 4			+\
 	sizeof(struct rkisp2_stats_awb)				+\
 	sizeof(struct rkisp2_stats_bls)				+\
 	sizeof(struct rkisp2_stats_rawawb)			+\
-	sizeof(struct rkisp2_stats_ae_big) * 3)
+	sizeof(struct rkisp2_stats_ae_big) * 3			+\
+	sizeof(struct rkisp2_stats_af))
 
 /*---------- Parameters ------------*/
 
@@ -356,6 +404,7 @@ struct rkisp2_stats_ae_big {
  * @RKISP2_PARAMS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
  * @RKISP2_PARAMS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  * @RKISP2_PARAMS_BLOCK_RAWAE3: Big AE window 3 (RAWAE_BIG1 registers)
+ * @RKISP2_PARAMS_BLOCK_RAWAF: Auto focus measure (RAWAF)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -390,6 +439,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_RAWAE1,
 	RKISP2_PARAMS_BLOCK_RAWAE2,
 	RKISP2_PARAMS_BLOCK_RAWAE3,
+	RKISP2_PARAMS_BLOCK_RAWAF,
 };
 
 /**
@@ -2003,6 +2053,11 @@ struct rkisp2_params_rawawb {
  * AE lite: the last block applied sets it for all three. rawae3 has its
  * own, RAWAE3_SEL.
  *
+ * While a RKISP2_PARAMS_BLOCK_RAWAF block has @ae_mode on, RAWAE_BIG1 is
+ * the AF engine's AE window and a RAWAE3 block is ignored, enable and
+ * disable alike (vendor skips rawae3 while afaemode_en is set). Send RAWAF
+ * before RAWAE3 in one buffer to get vendor's order.
+ *
  * Disable clears RAWAE_BIG_CTRL bit 0 and leaves the rest.
  *
  * @header: The RkISP2 parameters block header
@@ -2024,6 +2079,137 @@ struct rkisp2_params_ae_big {
 	struct rkisp2_isp_window meas_window;
 	struct rkisp2_isp_window subwin[RKISP2_AE_BIG_SUBWIN_NUM];
 	__u8 reserved[2];
+} __attribute__((aligned(8)));
+
+#define RKISP2_AF_WIN_NUM		2
+#define RKISP2_AF_GAMMA_NUM		17
+#define RKISP2_AF_CURVE_NUM		2
+#define RKISP2_AF_HIIR_COE_NUM		6
+#define RKISP2_AF_V1IIR_COE_NUM		9
+#define RKISP2_AF_V2IIR_COE_NUM		3
+#define RKISP2_AF_VFIR_COE_NUM		3
+
+/**
+ * struct rkisp2_af_ldg_curve - AF luma-dependent gain curve
+ *
+ * One RAWAF_{H,V}_CURVE{L,H} register: @lumth | @gain << 8 | @gslp << 16.
+ *
+ * @lumth: Luma threshold, 8 bits
+ * @gain: Gain, 8 bits
+ * @gslp: Gain slope, 16 bits
+ */
+struct rkisp2_af_ldg_curve {
+	__u8 lumth;
+	__u8 gain;
+	__u16 gslp;
+};
+
+/**
+ * struct rkisp2_params_af - auto focus measure (RAWAF)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_RAWAF`. The registers vendor
+ * isp_rawaf_config() writes (field list from isp3x_rawaf_meas_cfg, own
+ * layout). This is the ISP focus measure; IMX708 PDAF data is a sensor
+ * path and not this block. Results are in RKISP2_STATS_BLOCK_RAWAF.
+ *
+ * As vendor: AF is switched off while it is reprogrammed, window offsets
+ * are raised to at least 2 (horizontal) and 1 (vertical), window A's size
+ * is rounded down to a multiple of 15 (its 15x15 grid), @viir_en needs
+ * @gaus_en and @v1_fir_sel needs @viir_en, and the horizontal IIR, vertical
+ * IIR and luma-gain coefficients are written only when their enable is
+ * set. vendor's line_num and line_en are not in the struct: vendor
+ * isp_rawaf_config() never writes RAWAF_INT_LINE.
+ *
+ * With @ae_mode set, the driver also points RAWAE_BIG1 (vendor's rawae3) at
+ * window A with a 15x15 grid and switches it with AF, as vendor
+ * isp_rawaebig_config_foraf() does; RKISP2_PARAMS_BLOCK_RAWAE3 is ignored
+ * until AF is disabled, and RKISP2_STATS_BLOCK_RAWAE3 carries that window's
+ * results meanwhile.
+ *
+ * Disable clears RAWAF_CTRL bit 0 (and RAWAE_BIG1's in AE mode).
+ *
+ * @header: The RkISP2 parameters block header
+ * @win: Windows A and B, frame coordinates (16 bits each; the register
+ *	 holds V in the low half). Split per core in unite mode.
+ * @gamma_y: Gamma curve, 17 points, 16 bits each (RAWAF_GAMMA_Y0..8)
+ * @afm_thres: Focus value threshold, low 16 bits of RAWAF_THRES (the high
+ *	       half keeps its value)
+ * @h_fv_thresh: Horizontal focus value threshold, 16 bits
+ * @v_fv_thresh: Vertical focus value threshold, 16 bits
+ * @highlit_thresh: Highlight threshold, written as the whole register
+ * @h1iir1_coe: First horizontal filter, first IIR stage, 16 bits each
+ * @h1iir2_coe: First horizontal filter, second IIR stage
+ * @h2iir1_coe: Second horizontal filter, first IIR stage
+ * @h2iir2_coe: Second horizontal filter, second IIR stage
+ * @v1iir_coe: First vertical IIR filter, 16 bits each
+ * @v2iir_coe: Second vertical IIR filter, 16 bits each
+ * @v1fir_coe: First vertical FIR filter, 16 bits each
+ * @v2fir_coe: Second vertical FIR filter, 16 bits each
+ * @curve_h: Horizontal luma-dependent gain curves
+ * @curve_v: Vertical luma-dependent gain curves
+ * @rawaf_sel: Tap the engine measures, VI_ISP_PATH RAWAF_SEL, 2 bits
+ * @num_afm_win: Number of windows programmed (1 or 2; more is taken as 2)
+ * @gamma_en: Gamma enable, CTRL bit 1
+ * @gaus_en: Gaussian prefilter enable, CTRL bit 2
+ * @v1_fir_sel: First vertical filter is the FIR, CTRL bit 3
+ * @hiir_en: Horizontal IIR enable, CTRL bit 4
+ * @viir_en: Vertical IIR enable, CTRL bit 5
+ * @accu_8bit_mode: 8-bit accumulation, CTRL bit 6
+ * @ldg_en: Luma-dependent gain enable, CTRL bit 7
+ * @h1_fv_mode: First horizontal focus value mode, CTRL bit 8
+ * @h2_fv_mode: Second horizontal focus value mode, CTRL bit 9
+ * @v1_fv_mode: First vertical focus value mode, CTRL bit 10
+ * @v2_fv_mode: Second vertical focus value mode, CTRL bit 11
+ * @ae_mode: AF-AE mode, CTRL bit 12 (see above)
+ * @y_mode: Luma mode, CTRL bit 13
+ * @afm_var_shift: Focus value shift of windows A and B, 3 bits each
+ * @lum_var_shift: Luma shift of windows A and B, 3 bits each
+ * @h1iir_var_shift: First horizontal filter shift, 3 bits
+ * @h2iir_var_shift: Second horizontal filter shift, 3 bits
+ * @v1iir_var_shift: First vertical filter shift, 3 bits
+ * @v2iir_var_shift: Second vertical filter shift, 3 bits
+ * @reserved: padding
+ */
+struct rkisp2_params_af {
+	struct v4l2_isp_params_block_header header;
+	struct rkisp2_isp_window win[RKISP2_AF_WIN_NUM];
+	__u16 gamma_y[RKISP2_AF_GAMMA_NUM];
+	__u16 afm_thres;
+	__u16 h_fv_thresh;
+	__u16 v_fv_thresh;
+	__u16 highlit_thresh;
+	__s16 h1iir1_coe[RKISP2_AF_HIIR_COE_NUM];
+	__s16 h1iir2_coe[RKISP2_AF_HIIR_COE_NUM];
+	__s16 h2iir1_coe[RKISP2_AF_HIIR_COE_NUM];
+	__s16 h2iir2_coe[RKISP2_AF_HIIR_COE_NUM];
+	__s16 v1iir_coe[RKISP2_AF_V1IIR_COE_NUM];
+	__s16 v2iir_coe[RKISP2_AF_V2IIR_COE_NUM];
+	__s16 v1fir_coe[RKISP2_AF_VFIR_COE_NUM];
+	__s16 v2fir_coe[RKISP2_AF_VFIR_COE_NUM];
+	struct rkisp2_af_ldg_curve curve_h[RKISP2_AF_CURVE_NUM];
+	struct rkisp2_af_ldg_curve curve_v[RKISP2_AF_CURVE_NUM];
+	__u8 rawaf_sel;
+	__u8 num_afm_win;
+	__u8 gamma_en;
+	__u8 gaus_en;
+	__u8 v1_fir_sel;
+	__u8 hiir_en;
+	__u8 viir_en;
+	__u8 accu_8bit_mode;
+	__u8 ldg_en;
+	__u8 h1_fv_mode;
+	__u8 h2_fv_mode;
+	__u8 v1_fv_mode;
+	__u8 v2_fv_mode;
+	__u8 ae_mode;
+	__u8 y_mode;
+	__u8 afm_var_shift[RKISP2_AF_WIN_NUM];
+	__u8 lum_var_shift[RKISP2_AF_WIN_NUM];
+	__u8 h1iir_var_shift;
+	__u8 h2iir_var_shift;
+	__u8 v1iir_var_shift;
+	__u8 v2iir_var_shift;
+	__u8 reserved[3];
 } __attribute__((aligned(8)));
 
 #define RKISP2_PARAMS_MAX_SIZE					\
@@ -2054,6 +2240,7 @@ struct rkisp2_params_ae_big {
 	sizeof(struct rkisp2_params_dhaz)			+\
 	sizeof(struct rkisp2_params_3dlut)			+\
 	sizeof(struct rkisp2_params_rawawb)			+\
-	sizeof(struct rkisp2_params_ae_big) * 3)
+	sizeof(struct rkisp2_params_ae_big) * 3		+\
+	sizeof(struct rkisp2_params_af))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

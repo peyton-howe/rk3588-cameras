@@ -388,6 +388,7 @@ struct rkisp2_params_lut3d_buf {
 #define RKISP2_MEAS_RAWAE1		BIT(1)
 #define RKISP2_MEAS_RAWAE2		BIT(2)
 #define RKISP2_MEAS_RAWAE3		BIT(3)
+#define RKISP2_MEAS_RAWAF		BIT(4)
 
 /*
  * struct rkisp2_params - ISP input parameters device
@@ -402,6 +403,9 @@ struct rkisp2_params_lut3d_buf {
  * @lut3d_idx:			the 3D LUT buffer the next 3DLUT block fills
  * @meas_stats:			RKISP2_MEAS_* engines a params block enabled,
  *				read by the stats ISR; cleared at stream start
+ * @afaemode:			the RAWAF block has AF-AE mode on: RAWAE_BIG1 is
+ *				AF's AE window and RAWAE3 blocks are ignored
+ *				(vendor afaemode_en); cleared at stream start
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -421,6 +425,7 @@ struct rkisp2_params {
 	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
 	unsigned int lut3d_idx;
 	u32 meas_stats;
+	bool afaemode;
 };
 
 /*

@@ -41,6 +41,7 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(RAWAE1, ae_big),
 	RKISP2_STATS_BLOCK_INFO(RAWAE2, ae_big),
 	RKISP2_STATS_BLOCK_INFO(RAWAE3, ae_big),
+	RKISP2_STATS_BLOCK_INFO(RAWAF, af),
 };
 
 /*
@@ -55,6 +56,7 @@ union rkisp2_stats_block {
 	struct rkisp2_stats_bls bls;
 	struct rkisp2_stats_rawawb rawawb;
 	struct rkisp2_stats_ae_big ae_big;
+	struct rkisp2_stats_af af;
 };
 
 #define rkisp2_init_stats_block(rkisp2, buf, type)			\
@@ -646,6 +648,85 @@ static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
 }
 
 /*
+ * AF results, the registers vendor rkisp_stats_get_rawaf_meas_reg() reads:
+ * window B sums, the interrupt state, and four reads of the RAM port per
+ * cell of the 15x15 grid (v1, v2, h1, h2). Called with the measure-done
+ * bit set on every core. In unite mode the window B sums add up, the
+ * states are ORed and each grid cell is the sum of its two half cells.
+ */
+static void rkisp2_stats_af_read(struct rkisp2_device *rkisp2,
+				 struct rkisp2_stats_af *af)
+{
+	struct v4l2_isp_block_header header = af->header;
+	unsigned int i, core, dst;
+
+	memset(af, 0, sizeof(*af));
+	af->header = header;
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		af->afm_sum_b += rkisp2_read_core(rkisp2, core,
+						  ISP3X_RAWAF_SUM_B);
+		af->afm_lum_b += rkisp2_read_core(rkisp2, core,
+						  ISP3X_RAWAF_LUM_B);
+		af->int_state |= rkisp2_read_core(rkisp2, core,
+						  ISP3X_RAWAF_INT_STATE);
+		af->highlit_cnt_winb += rkisp2_read_core(rkisp2, core,
+					ISP3X_RAWAF_HIGHLIT_CNT_WINB);
+
+		for (i = 0; i < RKISP2_AF_GRID_NUM; i++) {
+			dst = i;
+			if (rkisp2_is_unite(rkisp2))
+				dst = (i / 15) * 15 +
+				      rkisp2_unite_col(core, i % 15, 15);
+			af->cells[dst].v1 += rkisp2_read_core(rkisp2, core,
+							ISP3X_RAWAF_RAM_DATA);
+			af->cells[dst].v2 += rkisp2_read_core(rkisp2, core,
+							ISP3X_RAWAF_RAM_DATA);
+			af->cells[dst].h1 += rkisp2_read_core(rkisp2, core,
+							ISP3X_RAWAF_RAM_DATA);
+			af->cells[dst].h2 += rkisp2_read_core(rkisp2, core,
+							ISP3X_RAWAF_RAM_DATA);
+		}
+	}
+	af->done = 1;
+}
+
+/*
+ * AF, while a RAWAF params block has it on. Vendor reads it at every frame
+ * end with its done bit set (no 3A interrupt bit), and clears that bit by
+ * writing CTRL back.
+ */
+static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
+				struct v4l2_isp_buffer *pbuf)
+{
+	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	union rkisp2_stats_block *block;
+	unsigned int core;
+	u32 ctrl[2], done;
+
+	if (!(rkisp2->params.meas_stats & RKISP2_MEAS_RAWAF))
+		return;
+
+	block = rkisp2_init_stats_block(rkisp2, pbuf, RKISP2_STATS_BLOCK_RAWAF);
+	if (IS_ERR(block))
+		return;
+	block->af.done = 0;
+
+	done = RKISP2_STATS_MEAS_DONE;
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		ctrl[core] = rkisp2_read_core(rkisp2, core, ISP3X_RAWAF_CTRL);
+		done &= ctrl[core];
+	}
+	if (!done)
+		return;
+
+	rkisp2_stats_af_read(rkisp2, &block->af);
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++)
+		rkisp2_write_core(rkisp2, core, ISP3X_RAWAF_CTRL, ctrl[core]);
+}
+
+/*
  * BLS measured values, as vendor rkisp_stats_get_bls_stats(): read the four
  * measured registers and name them by color from the sink Bayer pattern.
  * Only valid while the BLS block runs in measured mode.
@@ -757,6 +838,8 @@ static void rkisp2_stats_send_measurement_3a(struct rkisp2_stats *stats, u32 sta
 	rkisp2_stats_get_rawawb(stats, status, cur_stat_buf);
 
 	rkisp2_stats_get_ae_big(stats, status, cur_stat_buf);
+
+	rkisp2_stats_get_af(stats, cur_stat_buf);
 
 	rkisp2_stats_get_bls(stats, cur_stat_buf);
 
