@@ -36,6 +36,10 @@
 
 #define RKISP2_ISP_AWB_COUNTS_SIZE	225
 
+/* Dehaze histogram IIR: 64 samples read (HIST_REG0..31), 64 written (HIST_WR0..21) */
+#define RKISP2_DHAZ_HIST_IIR_NUM	64
+#define RKISP2_DHAZ_HIST_WR_NUM		64
+
 /**
  * enum rkisp2_isp_version - ISP variants
  *
@@ -113,6 +117,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  * @RKISP2_STATS_BLOCK_RAWAE3: Big AE window 3 (RAWAE_BIG1 registers)
  * @RKISP2_STATS_BLOCK_RAWAF: Auto focus measure (RAWAF)
+ * @RKISP2_STATS_BLOCK_DHAZ: Dehaze histogram IIR and adaptive values
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -127,6 +132,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_RAWAE2,
 	RKISP2_STATS_BLOCK_RAWAE3,
 	RKISP2_STATS_BLOCK_RAWAF,
+	RKISP2_STATS_BLOCK_DHAZ,
 };
 
 /**
@@ -373,6 +379,45 @@ struct rkisp2_stats_af {
 	__u8 reserved[7];
 };
 
+/**
+ * struct rkisp2_stats_dhaz - dehaze statistics
+ *
+ * @header: block header (type = RKISP2_STATS_BLOCK_DHAZ)
+ * @pic_sumh: DHAZ_SUMH_RD
+ * @adp_air_base: Adaptive air light base (DHAZ_ADP_RD0 bits 31:16)
+ * @adp_wt: Adaptive weight (DHAZ_ADP_RD0 bits 15:0)
+ * @adp_gratio: Adaptive gain ratio (DHAZ_ADP_RD1 bits 31:16)
+ * @adp_tmax: Adaptive transmission maximum (DHAZ_ADP_RD1 bits 15:0)
+ * @h_rgb_iir: Histogram IIR, HIST_REG0..31, two 16-bit samples per register
+ *	       (low half first)
+ * @done: Nonzero when this frame's values were read
+ * @reserved: padding
+ *
+ * What vendor rkisp_stats_get_dhaz_stats() reads at every frame end while
+ * DHAZ_CTRL has the module enabled. Present only while a
+ * RKISP2_PARAMS_BLOCK_DHAZ block has the module on. These are the values a
+ * soft write-back (struct rkisp2_params_dhaz @soft_wr_en) feeds back:
+ * @adp_wt -> @adp_wt_wr, @adp_air_base -> @adp_air_wr, @adp_tmax ->
+ * @adp_tmax_wr, @adp_gratio -> @adp_gratio_wr, @h_rgb_iir -> @hist_wr.
+ *
+ * In dual-ISP mode the two cores are merged with rkaiq's rule
+ * (RkAiqResourceTranslatorV3x::translateAdehazeStats): @pic_sumh is the
+ * sum (saturated at 0xffffffff), the four adp values are the mean, and
+ * each @h_rgb_iir sample is the mean weighted by each core's pic_sumh,
+ * clipped at 1023 (the plain mean when both sums are 0).
+ */
+struct rkisp2_stats_dhaz {
+	struct v4l2_isp_block_header header;
+	__u32 pic_sumh;
+	__u16 adp_air_base;
+	__u16 adp_wt;
+	__u16 adp_gratio;
+	__u16 adp_tmax;
+	__u16 h_rgb_iir[RKISP2_DHAZ_HIST_IIR_NUM];
+	__u8 done;
+	__u8 reserved[3];
+};
+
 #define RKISP2_STATS_MAX_SIZE					\
 	(sizeof(struct rkisp2_stats_ae_lite)			+\
 	sizeof(struct rkisp2_stats_hist) * 4			+\
@@ -380,7 +425,8 @@ struct rkisp2_stats_af {
 	sizeof(struct rkisp2_stats_bls)				+\
 	sizeof(struct rkisp2_stats_rawawb)			+\
 	sizeof(struct rkisp2_stats_ae_big) * 3			+\
-	sizeof(struct rkisp2_stats_af))
+	sizeof(struct rkisp2_stats_af)				+\
+	sizeof(struct rkisp2_stats_dhaz))
 
 /*---------- Parameters ------------*/
 
@@ -1611,10 +1657,12 @@ struct rkisp2_params_sharp {
  * writes them.
  *
  * Register programming only. @weipre_frame (the previous-frame weight) and
- * @iir_weight are written as vendor does, but the frame-to-frame loop has
- * no statistics or write-back in this driver until phase 4, so treat them
- * as inert: the first-frame bit set on enable is the only temporal state
- * the driver manages. Enabling from the disabled state sets
+ * @iir_weight are written as vendor does. The frame-to-frame state they
+ * weigh lives inside the hardware: ISP30 DRC has no readback register
+ * (vendor isp_stats_v3x.c never reads DRC, and every register from
+ * DRC_CTRL0 to DRC_IIRWG_GAIN is configuration), so there is no DRC stats
+ * block and userspace cannot close a loop on it. The first-frame bit set
+ * on enable is the only temporal state the driver manages. Enabling from the disabled state sets
  * ISP3X_ADRC_FST_FRAME (cleared at the next frame end). Disable writes 0
  * to DRC_CTRL0 and clears RKISP2_GAIN_DRC in ISP3X_GAIN_CTRL, as vendor
  * isp_hdrdrc_enable() does.
@@ -1631,14 +1679,14 @@ struct rkisp2_params_sharp {
  * @range_sgm_inv1: Range sigma inverse 1, 16 bits
  * @bilat_soft_thd: Bilateral soft threshold, 14 bits
  * @min_ogain: Minimum output gain, 16 bits
- * @iir_weight: Temporal IIR weight, 16 bits written (inert until phase 4)
+ * @iir_weight: Temporal IIR weight, 16 bits written
  * @gain_y: Gain curve, 16 bits each
  * @compres_y: Compression curve, 16 bits each
  * @scale_y: Scale curve, 16 bits each
  * @offset_pow2: Offset power of 2, 4 bits
  * @delta_scalein: Delta scale in, 8 bits
  * @bilat_wt_off: Bilateral weight offset, 8 bits
- * @weipre_frame: Previous-frame weight, 8 bits (inert until phase 4)
+ * @weipre_frame: Previous-frame weight, 8 bits
  * @weicur_pix: Current pixel weight, 8 bits
  * @motion_scl: Motion scale, 8 bits
  * @edge_scl: Edge scale, 8 bits
@@ -1683,11 +1731,20 @@ struct rkisp2_params_drc {
  * struct rkisp2_params_dhaz - Dehaze and enhancement (DHAZ)
  *
  * Identified by :c:type:`RKISP2_PARAMS_BLOCK_DHAZ`.
- * Fields are those vendor isp_dhaz_config() writes (isp3x_dhaz_cfg), minus
- * the soft write-back: vendor soft_wr_en, adp_*_wr and hist_wr[] are not
- * here. Until the phase 4 statistics block exists the driver always clears
- * the soft write enable (DHAZ_CTRL bit 25) and never writes the ADT_WR or
- * HIST_WR registers, so the hardware runs its own histogram IIR.
+ * Fields are those vendor isp_dhaz_config() writes (isp3x_dhaz_cfg).
+ *
+ * Soft write-back (@soft_wr_en, phase 4): with it set, DHAZ_CTRL bit 25 is
+ * set and the driver writes @adp_wt_wr, @adp_air_wr, @adp_tmax_wr,
+ * @adp_gratio_wr (DHAZ_ADT_WR0/1) and @hist_wr (DHAZ_HIST_WR0..21, three
+ * 10-bit samples per register), so the hardware takes its histogram IIR
+ * and adaptive values from userspace instead of keeping its own. The
+ * source of those values is the RKISP2_STATS_BLOCK_DHAZ stats block of an
+ * earlier frame (h_rgb_iir[] and the adp_* read values); the driver keeps
+ * no copy and writes exactly what the block carries. rkaiq turns this on
+ * only in dual-ISP mode, where it feeds both cores the merged state (its
+ * GetDehazeHistDuoISPSettingV30(); it ships the fixed ramp 16 * (i + 1)
+ * rather than the measured values). With @soft_wr_en 0 nothing of this is
+ * written, which is the phase 2 behaviour.
  *
  * Enabling the module from the disabled state sets DHAZ_CTRL's self force
  * update bit and ISP3X_DHAZ_FST_FRAME (cleared at the next frame end); in
@@ -1742,6 +1799,12 @@ struct rkisp2_params_drc {
  * @space_sigma_cur: Current-frame space sigma, 8 bits
  * @gaus_h: Gauss filter coefficients 0 to 2, 8 bits
  * @sigma_idx: Gain sigma index, 8 bits each
+ * @soft_wr_en: Soft write-back enable, 1 bit (DHAZ_CTRL bit 25)
+ * @adp_wt_wr: Written adaptive weight, 16 bits (soft write-back only)
+ * @adp_air_wr: Written adaptive air light, 16 bits (soft write-back only)
+ * @adp_tmax_wr: Written adaptive transmission maximum, 16 bits
+ * @adp_gratio_wr: Written adaptive gain ratio, 16 bits
+ * @hist_wr: Written histogram IIR, 10 bits each (soft write-back only)
  */
 struct rkisp2_params_dhaz {
 	struct v4l2_isp_params_block_header header;
@@ -1791,7 +1854,12 @@ struct rkisp2_params_dhaz {
 	__u8 space_sigma_cur;
 	__u8 gaus_h[3];
 	__u8 sigma_idx[RKISP2_DHAZ_SIGMA_IDX_NUM];
-	__u8 reserved[1];
+	__u8 soft_wr_en;
+	__u16 adp_wt_wr;
+	__u16 adp_air_wr;
+	__u16 adp_tmax_wr;
+	__u16 adp_gratio_wr;
+	__u16 hist_wr[RKISP2_DHAZ_HIST_WR_NUM];
 } __attribute__((aligned(8)));
 
 /* 9 x 9 x 9 grid points */

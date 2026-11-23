@@ -389,6 +389,7 @@ struct rkisp2_params_lut3d_buf {
 #define RKISP2_MEAS_RAWAE2		BIT(2)
 #define RKISP2_MEAS_RAWAE3		BIT(3)
 #define RKISP2_MEAS_RAWAF		BIT(4)
+#define RKISP2_MEAS_DHAZ		BIT(5)	/* phase 4: dehaze stats */
 
 /*
  * struct rkisp2_params - ISP input parameters device

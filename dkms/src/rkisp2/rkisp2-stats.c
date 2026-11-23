@@ -6,6 +6,8 @@
  * Copyright (C) 2026 Ideas on Board Oy.
  */
 
+#include <linux/math64.h>
+
 #include <media/v4l2-common.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -42,6 +44,7 @@ rkisp2_stats_blocks_info[] = {
 	RKISP2_STATS_BLOCK_INFO(RAWAE2, ae_big),
 	RKISP2_STATS_BLOCK_INFO(RAWAE3, ae_big),
 	RKISP2_STATS_BLOCK_INFO(RAWAF, af),
+	RKISP2_STATS_BLOCK_INFO(DHAZ, dhaz),
 };
 
 /*
@@ -57,6 +60,7 @@ union rkisp2_stats_block {
 	struct rkisp2_stats_rawawb rawawb;
 	struct rkisp2_stats_ae_big ae_big;
 	struct rkisp2_stats_af af;
+	struct rkisp2_stats_dhaz dhaz;
 };
 
 #define rkisp2_init_stats_block(rkisp2, buf, type)			\
@@ -727,6 +731,86 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 }
 
 /*
+ * Dehaze, while a DHAZ params block has the module on: the registers vendor
+ * rkisp_stats_get_dhaz_stats() reads at every frame end when DHAZ_CTRL has
+ * the enable set (no done bit, no 3A interrupt bit). One core is copied; in
+ * unite mode the two cores are merged with rkaiq's rule (see struct
+ * rkisp2_stats_dhaz).
+ */
+static void rkisp2_stats_dhaz_read(struct rkisp2_device *rkisp2,
+				   struct rkisp2_stats_dhaz *dhaz)
+{
+	u16 iir[2][RKISP2_DHAZ_HIST_IIR_NUM];
+	u32 sumh[2], rd0[2], rd1[2], val;
+	unsigned int i, core, cores = rkisp2_num_cores(rkisp2);
+	u64 wsum;
+
+	for (core = 0; core < cores; core++) {
+		sumh[core] = rkisp2_read_core(rkisp2, core, ISP3X_DHAZ_SUMH_RD);
+		rd0[core] = rkisp2_read_core(rkisp2, core, ISP3X_DHAZ_ADP_RD0);
+		rd1[core] = rkisp2_read_core(rkisp2, core, ISP3X_DHAZ_ADP_RD1);
+		for (i = 0; i < RKISP2_DHAZ_HIST_IIR_NUM / 2; i++) {
+			val = rkisp2_read_core(rkisp2, core,
+					       ISP3X_DHAZ_HIST_REG0 + 4 * i);
+			iir[core][2 * i] = val & 0xffff;
+			iir[core][2 * i + 1] = val >> 16;
+		}
+	}
+
+	if (cores == 1) {
+		dhaz->pic_sumh = sumh[0];
+		dhaz->adp_air_base = rd0[0] >> 16;
+		dhaz->adp_wt = rd0[0] & 0xffff;
+		dhaz->adp_gratio = rd1[0] >> 16;
+		dhaz->adp_tmax = rd1[0] & 0xffff;
+		memcpy(dhaz->h_rgb_iir, iir[0], sizeof(dhaz->h_rgb_iir));
+	} else {
+		wsum = (u64)sumh[0] + sumh[1];
+		dhaz->pic_sumh = min_t(u64, wsum, U32_MAX);
+		dhaz->adp_air_base = ((rd0[0] >> 16) + (rd0[1] >> 16)) / 2;
+		dhaz->adp_wt = ((rd0[0] & 0xffff) + (rd0[1] & 0xffff)) / 2;
+		dhaz->adp_gratio = ((rd1[0] >> 16) + (rd1[1] >> 16)) / 2;
+		dhaz->adp_tmax = ((rd1[0] & 0xffff) + (rd1[1] & 0xffff)) / 2;
+		for (i = 0; i < RKISP2_DHAZ_HIST_IIR_NUM; i++) {
+			u64 v;
+
+			if (wsum)
+				v = div64_u64((u64)iir[0][i] * sumh[0] +
+					      (u64)iir[1][i] * sumh[1], wsum);
+			else
+				v = ((u32)iir[0][i] + iir[1][i]) / 2;
+			dhaz->h_rgb_iir[i] = min_t(u64, v, 1023);
+		}
+	}
+	dhaz->done = 1;
+}
+
+static void rkisp2_stats_get_dhaz(struct rkisp2_stats *stats,
+				  struct v4l2_isp_buffer *pbuf)
+{
+	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	union rkisp2_stats_block *block;
+	unsigned int core;
+
+	if (!(rkisp2->params.meas_stats & RKISP2_MEAS_DHAZ))
+		return;
+
+	block = rkisp2_init_stats_block(rkisp2, pbuf, RKISP2_STATS_BLOCK_DHAZ);
+	if (IS_ERR(block))
+		return;
+	/* The vb2 buffer is reused: never leave an older frame's values. */
+	memset((u8 *)&block->dhaz + sizeof(block->dhaz.header), 0,
+	       sizeof(block->dhaz) - sizeof(block->dhaz.header));
+
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++)
+		if (!(rkisp2_read_core(rkisp2, core, ISP3X_DHAZ_CTRL) &
+		      ISP3X_DHAZ_ENMUX))
+			return;
+
+	rkisp2_stats_dhaz_read(rkisp2, &block->dhaz);
+}
+
+/*
  * BLS measured values, as vendor rkisp_stats_get_bls_stats(): read the four
  * measured registers and name them by color from the sink Bayer pattern.
  * Only valid while the BLS block runs in measured mode.
@@ -842,6 +926,8 @@ static void rkisp2_stats_send_measurement_3a(struct rkisp2_stats *stats, u32 sta
 	rkisp2_stats_get_af(stats, cur_stat_buf);
 
 	rkisp2_stats_get_bls(stats, cur_stat_buf);
+
+	rkisp2_stats_get_dhaz(stats, cur_stat_buf);
 
 	rkisp2_write(stats->rkisp2, ISP_ISP3A_ICR, stats->icr);
 

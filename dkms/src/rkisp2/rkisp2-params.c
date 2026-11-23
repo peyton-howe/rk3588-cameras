@@ -2149,8 +2149,17 @@ static void rkisp2_params_drc(struct rkisp2_params *params,
  * ISP3X_GAIN_CTRL. In unite mode an enabled module also gets the force
  * update bit on every write. CTRL is written once here with the end value.
  *
- * Until phase 4 the soft write-back stays off: DHAZ_CTRL bit 25 is always
- * clear and ADT_WR0/1 and HIST_WR0..21 are never written.
+ * Soft write-back (vendor soft_wr_en): only with the block's soft_wr_en,
+ * DHAZ_CTRL bit 25 is set and ADT_WR0/1 and HIST_WR0..21 get the values
+ * the block carries, exactly as vendor writes them. It was forced off in
+ * phase 2 because userspace had no source for those values. The
+ * RKISP2_STATS_BLOCK_DHAZ stats block (rkisp2_stats_get_dhaz()) now gives
+ * it the hardware's own histogram IIR and adaptive values of an earlier
+ * frame, so the loop can be closed in userspace as vendor's rkaiq does.
+ * The driver keeps no copy: a block without soft_wr_en writes none of it.
+ *
+ * The enable also turns the dehaze stats block on (RKISP2_MEAS_DHAZ), the
+ * disable off.
  */
 static void rkisp2_params_dhaz(struct rkisp2_params *params,
 			       union rkisp2_params_block block)
@@ -2170,6 +2179,7 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 			rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL,
 						RKISP2_GAIN_DHAZ);
 		}
+		params->meas_stats &= ~RKISP2_MEAS_DHAZ;
 		return;
 	}
 
@@ -2177,6 +2187,23 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 		return;
 
 	was_on = ctrl & ISP3X_DHAZ_ENMUX;
+
+	if (arg->soft_wr_en & 1) {
+		rkisp2_write(rkisp2, ISP3X_DHAZ_ADT_WR0,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->adp_wt_wr,
+							arg->adp_air_wr));
+		rkisp2_write(rkisp2, ISP3X_DHAZ_ADT_WR1,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->adp_tmax_wr,
+							arg->adp_gratio_wr));
+		/* 64 samples, three per register: 21 full registers and one */
+		for (i = 0; i < RKISP2_DHAZ_HIST_WR_NUM / 3; i++)
+			rkisp2_write(rkisp2, ISP3X_DHAZ_HIST_WR0 + 4 * i,
+				     rkisp2_params_pack_10x3(arg->hist_wr[3 * i],
+							     arg->hist_wr[3 * i + 1],
+							     arg->hist_wr[3 * i + 2]));
+		rkisp2_write(rkisp2, ISP3X_DHAZ_HIST_WR0 + 4 * i,
+			     arg->hist_wr[3 * i] & 0x3ff);
+	}
 
 	rkisp2_write(rkisp2, ISP3X_DHAZ_ADP0,
 		     RKISP2_CIF_ISP_PACK_4BYTE(arg->dc_min_th, arg->dc_max_th,
@@ -2246,6 +2273,8 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 	      (arg->dc_en & 0x1) << 4 |
 	      (arg->round_en & 0x1) << 26 |
 	      ISP3X_DHAZ_ENMUX;
+	if (arg->soft_wr_en & 1)
+		val |= ISP3X_DHAZ_SOFT_WR_EN;
 	if (!was_on || rkisp2_is_unite(rkisp2))
 		val |= ISP3X_DHAZ_SELF_FORCE_UPD;
 	rkisp2_write(rkisp2, ISP3X_DHAZ_CTRL, val);
@@ -2253,6 +2282,7 @@ static void rkisp2_params_dhaz(struct rkisp2_params *params,
 	if (!was_on)
 		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
 				      ISP3X_DHAZ_FST_FRAME);
+	params->meas_stats |= RKISP2_MEAS_DHAZ;
 }
 
 /*
