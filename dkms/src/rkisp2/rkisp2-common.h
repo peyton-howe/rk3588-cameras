@@ -386,6 +386,7 @@ struct rkisp2_params_lut3d_buf {
  */
 #define RKISP2_MEAS_RAWAWB		BIT(0)
 #define RKISP2_MEAS_RAWAE1		BIT(1)
+#define RKISP2_MEAS_RAWAE2		BIT(2)
 
 /*
  * struct rkisp2_params - ISP input parameters device

@@ -285,6 +285,14 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_AEBIG(2, WND1_OFFSET),
 		RKISP2_DEBUG_AEBIG(2, WND4_SIZE),
 		RKISP2_DEBUG_AEBIG(2, WND1_SUMG),
+		/* rawae2 is BIG3 */
+		RKISP2_DEBUG_AEBIG(3, CTRL),
+		RKISP2_DEBUG_AEBIG(3, BLK_SIZE),
+		RKISP2_DEBUG_AEBIG(3, OFFSET),
+		RKISP2_DEBUG_AEBIG(3, WND1_SIZE),
+		RKISP2_DEBUG_AEBIG(3, WND1_OFFSET),
+		RKISP2_DEBUG_AEBIG(3, WND4_SIZE),
+		RKISP2_DEBUG_AEBIG(3, WND1_SUMG),
 		{ /* Sentinel */ },
 	};
 	struct rkisp2_device *rkisp2 = m->private;

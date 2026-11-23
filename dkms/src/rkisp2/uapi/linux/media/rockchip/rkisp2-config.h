@@ -110,6 +110,7 @@ enum rkisp2_isp_histogram_data_sel {
  * @RKISP2_STATS_BLOCK_BLS: Black level measured values
  * @RKISP2_STATS_BLOCK_RAWAWB: Full ISP30 AWB white-point sums
  * @RKISP2_STATS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
+ * @RKISP2_STATS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  */
 enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_AE_LITE,
@@ -121,6 +122,7 @@ enum rkisp2_stats_block_type {
 	RKISP2_STATS_BLOCK_BLS,
 	RKISP2_STATS_BLOCK_RAWAWB,
 	RKISP2_STATS_BLOCK_RAWAE1,
+	RKISP2_STATS_BLOCK_RAWAE2,
 };
 
 /**
@@ -313,7 +315,7 @@ struct rkisp2_stats_ae_big {
 	sizeof(struct rkisp2_stats_awb)				+\
 	sizeof(struct rkisp2_stats_bls)				+\
 	sizeof(struct rkisp2_stats_rawawb)			+\
-	sizeof(struct rkisp2_stats_ae_big))
+	sizeof(struct rkisp2_stats_ae_big) * 2)
 
 /*---------- Parameters ------------*/
 
@@ -350,6 +352,7 @@ struct rkisp2_stats_ae_big {
  * @RKISP2_PARAMS_BLOCK_3DLUT: 3D color lookup table
  * @RKISP2_PARAMS_BLOCK_RAWAWB: Full ISP30 AWB measurement
  * @RKISP2_PARAMS_BLOCK_RAWAE1: Big AE window 1 (RAWAE_BIG2 registers)
+ * @RKISP2_PARAMS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -382,6 +385,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_3DLUT,
 	RKISP2_PARAMS_BLOCK_RAWAWB,
 	RKISP2_PARAMS_BLOCK_RAWAE1,
+	RKISP2_PARAMS_BLOCK_RAWAE2,
 };
 
 /**
@@ -1975,10 +1979,12 @@ struct rkisp2_params_rawawb {
 /**
  * struct rkisp2_params_ae_big - one big auto exposure window
  *
- * Identified by :c:type:`RKISP2_PARAMS_BLOCK_RAWAE1`. The registers vendor
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_RAWAE1` and
+ * :c:type:`RKISP2_PARAMS_BLOCK_RAWAE2`. The registers vendor
  * isp_rawaebig_config() writes (field list from isp2x_rawaebig_meas_cfg).
  * Vendor's rawae1 is the RAWAE_BIG2 register block and measures on 3A
- * interrupt CH1. AE lite (RKISP2_PARAMS_BLOCK_AE_LITE) stays window 0.
+ * interrupt CH1, rawae2 is RAWAE_BIG3 on CH2. AE lite
+ * (RKISP2_PARAMS_BLOCK_AE_LITE) stays window 0.
  * Results are in the stats block of the same name.
  *
  * The driver divides @meas_window by the grid size and programs the cell
@@ -1987,8 +1993,8 @@ struct rkisp2_params_rawawb {
  * it would reach the last two lines, and an even number of rows).
  * Subwindows are programmed as start and end (offset + size) like vendor.
  *
- * @rawae_sel shares VI_ISP_PATH RAWAE012_SEL with AE lite: the last block
- * applied sets it for both.
+ * @rawae_sel of rawae1 and rawae2 is VI_ISP_PATH RAWAE012_SEL, shared with
+ * AE lite: the last block applied sets it for all three.
  *
  * Disable clears RAWAE_BIG_CTRL bit 0 and leaves the rest.
  *
@@ -2041,6 +2047,6 @@ struct rkisp2_params_ae_big {
 	sizeof(struct rkisp2_params_dhaz)			+\
 	sizeof(struct rkisp2_params_3dlut)			+\
 	sizeof(struct rkisp2_params_rawawb)			+\
-	sizeof(struct rkisp2_params_ae_big))
+	sizeof(struct rkisp2_params_ae_big) * 2)
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
