@@ -1948,9 +1948,11 @@ struct rkisp2_rawawb_exc_region {
  * @yuv_ls: The four light sources of the 3D YUV detection
  * @xy: The seven XY detection regions
  * @exc: The seven exclusion regions
- * @multiwindow: Four extra windows (RAWAWB_MULTIWINDOWn_OFFS and _SIZE,
- *		 16 bits each), frame coordinates, split per core in unite
- *		 mode like @meas_window
+ * @multiwindow: Four extra windows, offset and size in frame coordinates,
+ *		 split per core in unite mode like @meas_window. The driver
+ *		 programs RAWAWB_MULTIWINDOWn_OFFS with the offset and
+ *		 RAWAWB_MULTIWINDOWn_SIZE with the end coordinate (offset +
+ *		 size, 16 bits each), as rkaiq does for ISP30
  * @pre_wbgain_inv: Inverse of the white balance gains applied before the
  *		    engine, R, G and B, 16 bits each
  * @rgb2ryuv_mat: RGB to rotated YUV matrix, rows Y, U and V, columns R, G

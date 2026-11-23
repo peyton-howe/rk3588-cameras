@@ -2533,6 +2533,13 @@ static void rkisp2_params_rawawb(struct rkisp2_params *params,
 	}
 	rkisp2_write(rkisp2, ISP3X_RAWAWB_MULTIWINDOW_EXC_CTRL, val);
 
+	/*
+	 * MULTIWINDOWn_SIZE holds the window's end coordinate, not its size:
+	 * rkaiq fills vendor's *_size fields with offset + size
+	 * (Isp3xParams.cpp convertAiqAwbToIsp3xParams()) and its unite
+	 * splitter adds each core's offset back after the split
+	 * (IspParamsSplitter.cpp). Vendor writes the field unchanged.
+	 */
 	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
 		for (i = 0; i < RKISP2_RAWAWB_MULTIWINDOW_NUM; i++) {
 			const struct rkisp2_isp_window *win = &arg->multiwindow[i];
@@ -2545,7 +2552,8 @@ static void rkisp2_params_rawawb(struct rkisp2_params *params,
 								     win->v_offs));
 			rkisp2_write_core(rkisp2, core,
 					  ISP3X_RAWAWB_MULTIWINDOW0_SIZE + 8 * i,
-					  RKISP2_CIF_ISP_PACK_2SHORT(h_size,
+					  RKISP2_CIF_ISP_PACK_2SHORT(h_offs + h_size,
+								     win->v_offs +
 								     win->v_size));
 		}
 	}
