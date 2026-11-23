@@ -242,6 +242,7 @@ struct rkisp2_stats_bls {
  * @RKISP2_PARAMS_BLOCK_DPCC: Defective pixel cluster correction (3 instances)
  * @RKISP2_PARAMS_BLOCK_GIC: Green imbalance correction
  * @RKISP2_PARAMS_BLOCK_BAYNR: Bayer 2D noise reduction
+ * @RKISP2_PARAMS_BLOCK_YNR: Luma noise reduction
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -266,6 +267,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_DPCC,
 	RKISP2_PARAMS_BLOCK_GIC,
 	RKISP2_PARAMS_BLOCK_BAYNR,
+	RKISP2_PARAMS_BLOCK_YNR,
 };
 
 /**
@@ -1175,6 +1177,117 @@ struct rkisp2_params_baynr {
 	__u8 reserved[7];
 } __attribute__((aligned(8)));
 
+#define RKISP2_YNR_XY_NUM		17
+
+/**
+ * struct rkisp2_params_ynr - Luma noise reduction (YNR)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_YNR`.
+ * Fields are those vendor isp_ynr_config() writes (isp3x_ynr_cfg).
+ *
+ * @rnr_center_h and @rnr_center_v are the radial noise reduction center in
+ * full-frame pixels. In dual-ISP (unite) mode the driver gives each core
+ * its own x: the left core takes @rnr_center_h as is, the right core takes
+ * it minus the column its input starts at (the cut between the cores less
+ * the 128 overlap columns), clamped at 0. That is what rkaiq's splitter
+ * computes for the frame center. Every other field is the same on both
+ * cores.
+ *
+ * Enabling the module from the disabled state also sets the YNR
+ * first-frame bit in ISP_CTRL1 (as vendor isp_ynr_enable() does); the
+ * driver clears it again at the next frame end.
+ *
+ * @header: The RkISP2 parameters block header
+ * @global_gain: Global gain, 10 bits
+ * @rnr_max_r: Radial NR maximum radius, 16 bits
+ * @local_gainscale: Local gain scale, 16 bits
+ * @rnr_center_h: Radial NR center, x (full-frame pixels), 16 bits
+ * @rnr_center_v: Radial NR center, y, 16 bits
+ * @localgain_adj_thresh: Local gain adjust threshold, 16 bits
+ * @localgain_adj: Local gain adjust, 16 bits
+ * @low_bf_inv: Low-frequency bilateral filter inverse sigma 0 and 1, 16 bits
+ * @low_thred_adj: Low-frequency threshold adjust, 16 bits
+ * @low_peak_supress: Low-frequency peak suppression, 16 bits
+ * @low_edge_adj_thresh: Low-frequency edge adjust threshold, 16 bits
+ * @low_dist_adj: Low-frequency distance adjust, 16 bits
+ * @low_center_weight: Low-frequency center weight, 16 bits
+ * @high_thred_adj: High-frequency threshold adjust, 16 bits
+ * @hi_min_adj: High-frequency minimum adjust, 16 bits
+ * @lbf_weight_thres: Low bilateral filter weight threshold, 16 bits
+ * @frame_full_size: Frame full size, 16 bits
+ * @low_gauss1_coeff2: Gauss 1 coefficient 2, 16 bits
+ * @low_gauss2_coeff2: Gauss 2 coefficient 2, 16 bits
+ * @luma_points_x: Noise curve luma points, 16 bits each
+ * @lsgm_y: Low-frequency sigma curve, 16 bits each
+ * @hsgm_y: High-frequency sigma curve, 16 bits each
+ * @rnr_en: Radial NR enable, 1 bit
+ * @thumb_mix_cur_en: Thumbnail mix current frame enable, 1 bit
+ * @global_gain_alpha: Global gain alpha, 4 bits
+ * @flt1x1_bypass_sel: 1x1 filter bypass select, 2 bits
+ * @sft5x5_bypass: 5x5 soft filter bypass, 1 bit
+ * @flt1x1_bypass: 1x1 filter bypass, 1 bit
+ * @lgft3x3_bypass: 3x3 low Gauss filter bypass, 1 bit
+ * @lbft5x5_bypass: 5x5 low bilateral filter bypass, 1 bit
+ * @bft3x3_bypass: 3x3 bilateral filter bypass, 1 bit
+ * @low_bi_weight: Low-frequency bilateral weight, 8 bits
+ * @low_weight: Low-frequency weight, 8 bits
+ * @hi_edge_thed: High-frequency edge threshold, 8 bits
+ * @high_retain_weight: High-frequency retain weight, 8 bits
+ * @base_filter_weight: High-frequency base filter weights 0 to 2, 8 bits
+ * @low_gauss1_coeff0: Gauss 1 coefficient 0, 8 bits
+ * @low_gauss1_coeff1: Gauss 1 coefficient 1, 8 bits
+ * @low_gauss2_coeff0: Gauss 2 coefficient 0, 8 bits
+ * @low_gauss2_coeff1: Gauss 2 coefficient 1, 8 bits
+ * @direction_weight: Direction weights 0 to 7, 8 bits
+ * @rnr_strength: Radial NR strength curve, 8 bits each
+ */
+struct rkisp2_params_ynr {
+	struct v4l2_isp_params_block_header header;
+	__u16 global_gain;
+	__u16 rnr_max_r;
+	__u16 local_gainscale;
+	__u16 rnr_center_h;
+	__u16 rnr_center_v;
+	__u16 localgain_adj_thresh;
+	__u16 localgain_adj;
+	__u16 low_bf_inv[2];
+	__u16 low_thred_adj;
+	__u16 low_peak_supress;
+	__u16 low_edge_adj_thresh;
+	__u16 low_dist_adj;
+	__u16 low_center_weight;
+	__u16 high_thred_adj;
+	__u16 hi_min_adj;
+	__u16 lbf_weight_thres;
+	__u16 frame_full_size;
+	__u16 low_gauss1_coeff2;
+	__u16 low_gauss2_coeff2;
+	__u16 luma_points_x[RKISP2_YNR_XY_NUM];
+	__u16 lsgm_y[RKISP2_YNR_XY_NUM];
+	__u16 hsgm_y[RKISP2_YNR_XY_NUM];
+	__u8 rnr_en;
+	__u8 thumb_mix_cur_en;
+	__u8 global_gain_alpha;
+	__u8 flt1x1_bypass_sel;
+	__u8 sft5x5_bypass;
+	__u8 flt1x1_bypass;
+	__u8 lgft3x3_bypass;
+	__u8 lbft5x5_bypass;
+	__u8 bft3x3_bypass;
+	__u8 low_bi_weight;
+	__u8 low_weight;
+	__u8 hi_edge_thed;
+	__u8 high_retain_weight;
+	__u8 base_filter_weight[3];
+	__u8 low_gauss1_coeff0;
+	__u8 low_gauss1_coeff1;
+	__u8 low_gauss2_coeff0;
+	__u8 low_gauss2_coeff1;
+	__u8 direction_weight[8];
+	__u8 rnr_strength[RKISP2_YNR_XY_NUM];
+	__u8 reserved[5];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -1195,6 +1308,7 @@ struct rkisp2_params_baynr {
 	sizeof(struct rkisp2_params_gain)			+\
 	sizeof(struct rkisp2_params_dpcc)			+\
 	sizeof(struct rkisp2_params_gic)			+\
-	sizeof(struct rkisp2_params_baynr))
+	sizeof(struct rkisp2_params_baynr)			+\
+	sizeof(struct rkisp2_params_ynr))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

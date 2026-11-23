@@ -60,6 +60,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_dpcc *dpcc;
 	const struct rkisp2_params_gic *gic;
 	const struct rkisp2_params_baynr *baynr;
+	const struct rkisp2_params_ynr *ynr;
 	const __u8 *data;
 };
 
@@ -103,6 +104,8 @@ static void rkisp2_params_gic(struct rkisp2_params *params,
 			      union rkisp2_params_block block);
 static void rkisp2_params_baynr(struct rkisp2_params *params,
 				union rkisp2_params_block block);
+static void rkisp2_params_ynr(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -142,6 +145,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(DPCC, dpcc, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(GIC, gic, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAYNR, baynr, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(YNR, ynr, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -168,6 +172,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(DPCC, dpcc),
 	RKISP2_PARAMS_BLOCK_INFO(GIC, gic),
 	RKISP2_PARAMS_BLOCK_INFO(BAYNR, baynr),
+	RKISP2_PARAMS_BLOCK_INFO(YNR, ynr),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -177,6 +182,7 @@ static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
 static_assert(sizeof(struct rkisp2_params_dpcc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_baynr) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_ynr) % 8 == 0);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
 static_assert(ISP3X_DPCC1_BASE - ISP3X_DPCC0_BASE == 0x100);
 static_assert(ISP3X_DPCC2_BASE - ISP3X_DPCC1_BASE == 0x100);
@@ -1603,6 +1609,150 @@ static void rkisp2_params_baynr(struct rkisp2_params *params,
 	rkisp2_write(rkisp2, ISP3X_BAYNR_CTRL, val);
 }
 
+/*
+ * YNR. Vendor isp_ynr_config() writes GLOBAL_CTRL (keeping the enable bit)
+ * and the coefficients, and isp_ynr_enable() sets the enable bit and, when
+ * the module was off, the first-frame bit in ISP_CTRL1. Disable clears only
+ * the enable bit.
+ *
+ * The radial center x is a frame coordinate. In unite mode the right core
+ * sees the frame from rkisp2_unite_split() - RKISP2_UNITE_EXTEND_PIXEL on,
+ * so it gets x minus that (rkaiq's Isp3xSplitAynrParams() does the same
+ * for the frame center). A center left of that column is clamped to 0.
+ */
+static void rkisp2_params_ynr(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_ynr *arg = block.ynr;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 val, center_h, right_h, start;
+	unsigned int i;
+	bool was_on;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_param_clear_bits(params, ISP3X_YNR_GLOBAL_CTRL,
+					ISP3X_MODULE_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	was_on = rkisp2_read(rkisp2, ISP3X_YNR_GLOBAL_CTRL) & ISP3X_MODULE_EN;
+
+	rkisp2_write(rkisp2, ISP3X_YNR_RNR_MAX_R,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->rnr_max_r,
+						arg->local_gainscale));
+
+	center_h = arg->rnr_center_h;
+	if (rkisp2_is_unite(rkisp2)) {
+		start = rkisp2_unite_split(rkisp2->resizer_devs[0].sink_size.width) -
+			RKISP2_UNITE_EXTEND_PIXEL;
+		right_h = center_h > start ? center_h - start : 0;
+		rkisp2_write_split(rkisp2, ISP3X_YNR_RNR_CENTER_COOR,
+				   RKISP2_CIF_ISP_PACK_2SHORT(center_h,
+							      arg->rnr_center_v),
+				   RKISP2_CIF_ISP_PACK_2SHORT(right_h,
+							      arg->rnr_center_v));
+	} else {
+		rkisp2_write(rkisp2, ISP3X_YNR_RNR_CENTER_COOR,
+			     RKISP2_CIF_ISP_PACK_2SHORT(center_h,
+							arg->rnr_center_v));
+	}
+
+	rkisp2_write(rkisp2, ISP3X_YNR_LOCAL_GAIN_CTRL,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->localgain_adj_thresh,
+						arg->localgain_adj));
+	rkisp2_write(rkisp2, ISP3X_YNR_LOWNR_CTRL0,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->low_bf_inv[0],
+						arg->low_bf_inv[1]));
+	rkisp2_write(rkisp2, ISP3X_YNR_LOWNR_CTRL1,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->low_thred_adj,
+						arg->low_peak_supress));
+	rkisp2_write(rkisp2, ISP3X_YNR_LOWNR_CTRL2,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->low_edge_adj_thresh,
+						arg->low_dist_adj));
+	rkisp2_write(rkisp2, ISP3X_YNR_LOWNR_CTRL3,
+		     (u32)arg->low_bi_weight << 24 |
+		     (u32)arg->low_weight << 16 |
+		     arg->low_center_weight);
+	rkisp2_write(rkisp2, ISP3X_YNR_HIGHNR_CTRL0,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->high_thred_adj,
+						arg->hi_min_adj));
+	rkisp2_write(rkisp2, ISP3X_YNR_HIGHNR_CTRL1,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->hi_edge_thed,
+						arg->high_retain_weight));
+	rkisp2_write(rkisp2, ISP3X_YNR_HIGHNR_BASE_FILTER_WEIGHT,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->base_filter_weight[0],
+					       arg->base_filter_weight[1],
+					       arg->base_filter_weight[2], 0));
+	rkisp2_write(rkisp2, ISP3X_YNR_LOWNR_CTRL4,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->lbf_weight_thres,
+						arg->frame_full_size));
+	rkisp2_write(rkisp2, ISP3X_YNR_GAUSS1_COEFF,
+		     (u32)arg->low_gauss1_coeff2 << 16 |
+		     arg->low_gauss1_coeff1 << 8 |
+		     arg->low_gauss1_coeff0);
+	rkisp2_write(rkisp2, ISP3X_YNR_GAUSS2_COEFF,
+		     (u32)arg->low_gauss2_coeff2 << 16 |
+		     arg->low_gauss2_coeff1 << 8 |
+		     arg->low_gauss2_coeff0);
+	rkisp2_write(rkisp2, ISP3X_YNR_DIRECTION_W_0_3,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->direction_weight[0],
+					       arg->direction_weight[1],
+					       arg->direction_weight[2],
+					       arg->direction_weight[3]));
+	rkisp2_write(rkisp2, ISP3X_YNR_DIRECTION_W_4_7,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->direction_weight[4],
+					       arg->direction_weight[5],
+					       arg->direction_weight[6],
+					       arg->direction_weight[7]));
+
+	/* 17 points: two per register, the last register half used. */
+	for (i = 0; i < RKISP2_YNR_XY_NUM / 2; i++) {
+		rkisp2_write(rkisp2, ISP3X_YNR_SGM_DX_0_1 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->luma_points_x[2 * i],
+							arg->luma_points_x[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_YNR_LSGM_Y_0_1 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->lsgm_y[2 * i],
+							arg->lsgm_y[2 * i + 1]));
+		rkisp2_write(rkisp2, ISP3X_YNR_HSGM_Y_0_1 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->hsgm_y[2 * i],
+							arg->hsgm_y[2 * i + 1]));
+	}
+	rkisp2_write(rkisp2, ISP3X_YNR_SGM_DX_0_1 + 4 * i,
+		     arg->luma_points_x[2 * i]);
+	rkisp2_write(rkisp2, ISP3X_YNR_LSGM_Y_0_1 + 4 * i, arg->lsgm_y[2 * i]);
+	rkisp2_write(rkisp2, ISP3X_YNR_HSGM_Y_0_1 + 4 * i, arg->hsgm_y[2 * i]);
+
+	/* 17 strengths: four per register, the last register has one. */
+	for (i = 0; i < RKISP2_YNR_XY_NUM / 4; i++)
+		rkisp2_write(rkisp2, ISP3X_YNR_RNR_STRENGTH03 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_4BYTE(arg->rnr_strength[4 * i],
+						       arg->rnr_strength[4 * i + 1],
+						       arg->rnr_strength[4 * i + 2],
+						       arg->rnr_strength[4 * i + 3]));
+	rkisp2_write(rkisp2, ISP3X_YNR_RNR_STRENGTH03 + 4 * i,
+		     arg->rnr_strength[4 * i]);
+
+	val = (arg->rnr_en & 0x1) << 26 |
+	      (arg->thumb_mix_cur_en & 0x1) << 24 |
+	      (arg->global_gain_alpha & 0xf) << 20 |
+	      (arg->global_gain & 0x3ff) << 8 |
+	      (arg->flt1x1_bypass_sel & 0x3) << 6 |
+	      (arg->sft5x5_bypass & 0x1) << 5 |
+	      (arg->flt1x1_bypass & 0x1) << 4 |
+	      (arg->lgft3x3_bypass & 0x1) << 3 |
+	      (arg->lbft5x5_bypass & 0x1) << 2 |
+	      (arg->bft3x3_bypass & 0x1) << 1 |
+	      ISP3X_MODULE_EN;
+	rkisp2_write(rkisp2, ISP3X_YNR_GLOBAL_CTRL, val);
+
+	if (!was_on)
+		rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+				      ISP3X_YNR_FST_FRAME);
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -1643,9 +1793,25 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
+/*
+ * First-frame bits in ISP_CTRL1. A handler sets one when it turns its module
+ * on (vendor isp_<module>_enable()); vendor rkisp_params_clear_fstflg() clears
+ * them at every frame end, before the next params buffer is applied.
+ * RAW3D_FST_FRAME joins when Bayer 3DNR does.
+ */
+#define RKISP2_PARAMS_FST_FRAME_BITS \
+	(ISP3X_YNR_FST_FRAME | ISP3X_ADRC_FST_FRAME | \
+	 ISP3X_DHAZ_FST_FRAME | ISP3X_CNR_FST_FRAME)
+
 void rkisp2_params_isr(struct rkisp2_params *params)
 {
 	struct rkisp2_params_buffer *buf;
+	u32 fst;
+
+	fst = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL1) &
+	      RKISP2_PARAMS_FST_FRAME_BITS;
+	if (fst)
+		rkisp2_param_clear_bits(params, ISP3X_ISP_CTRL1, fst);
 
 	spin_lock(&params->buf_lock);
 	buf = list_first_entry_or_null(&params->params,
