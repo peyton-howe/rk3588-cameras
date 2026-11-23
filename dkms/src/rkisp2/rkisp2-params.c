@@ -2322,6 +2322,17 @@ static void rkisp2_params_3dlut(struct rkisp2_params *params,
  */
 #define RKISP2_MEAS_CTRL_DONE		BIT(31)
 
+/*
+ * RAWAE_BIG*_CTRL bits the hardware sets that no handler writes (Phase 3
+ * board run): bit 30 reads 1 even before any enable and survives a write
+ * of 0, and bit 3 reads 1 together with the done flag. Vendor names
+ * neither (only EN, WND0_NUM and WND1-4_EN, regs_v3x.h). The read-modify-
+ * write paths drop them with the done flag so they never write back a
+ * value read from the hardware, as vendor's register cache (unite mode)
+ * and its config path never do.
+ */
+#define RKISP2_RAWAE_BIG_CTRL_STATUS	(RKISP2_MEAS_CTRL_DONE | BIT(30) | BIT(3))
+
 /* One measurement window for one core: rkisp2_unite_window() in unite mode. */
 static void rkisp2_params_meas_window(struct rkisp2_device *rkisp2,
 				      unsigned int core,
@@ -2663,7 +2674,7 @@ static void rkisp2_params_ae_big(struct rkisp2_params *params,
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ctrl,
 					ISP3X_RAWAE_BIG_EN |
-					RKISP2_MEAS_CTRL_DONE);
+					RKISP2_RAWAE_BIG_CTRL_STATUS);
 		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, eng->irq);
 		params->meas_stats &= ~eng->meas;
 		return;
