@@ -70,6 +70,8 @@ union rkisp2_params_block {
 	const struct rkisp2_params_rawawb *rawawb;
 	const struct rkisp2_params_ae_big *ae_big;
 	const struct rkisp2_params_af *af;
+	const struct rkisp2_params_cac *cac;
+	const struct rkisp2_params_ldch *ldch;
 	const __u8 *data;
 };
 
@@ -131,6 +133,10 @@ static void rkisp2_params_ae_big(struct rkisp2_params *params,
 				 union rkisp2_params_block block);
 static void rkisp2_params_af(struct rkisp2_params *params,
 			     union rkisp2_params_block block);
+static void rkisp2_params_cac(struct rkisp2_params *params,
+			      union rkisp2_params_block block);
+static void rkisp2_params_ldch(struct rkisp2_params *params,
+			       union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -181,6 +187,8 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE2, ae_big, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAE3, ae_big, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(RAWAF, af, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CAC, cac, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(LDCH, ldch, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -218,6 +226,8 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(RAWAE2, ae_big),
 	RKISP2_PARAMS_BLOCK_INFO(RAWAE3, ae_big),
 	RKISP2_PARAMS_BLOCK_INFO(RAWAF, af),
+	RKISP2_PARAMS_BLOCK_INFO(CAC, cac),
+	RKISP2_PARAMS_BLOCK_INFO(LDCH, ldch),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -236,6 +246,10 @@ static_assert(sizeof(struct rkisp2_params_3dlut) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_rawawb) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ae_big) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_af) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_cac) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_ldch) % 8 == 0);
+/* The 11 CAC strength registers follow each other. */
+static_assert(ISP3X_CAC_STRENGTH10 - ISP3X_CAC_STRENGTH0 == 10 * 4);
 /* One 32-bit DMA word per 3D LUT sample. */
 static_assert(RKISP2_PARAMS_LUT3D_SIZE == RKISP2_3DLUT_SAMPLES * 4);
 /* The DPCC instances are 0x100 apart and have identical layouts. */
@@ -280,9 +294,17 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  *
  * LDCH has no GAIN_CTRL bit. Vendor keeps gain and LDCH exclusive: gain
  * refuses to enable while LDCH is on (checked in rkisp2_params_gain()), and
- * the LDCH handler, when it arrives, must refuse to enable while
- * ISP3X_GAIN_CTRL has ISP3X_MODULE_EN set.
+ * rkisp2_params_ldch() refuses to enable while ISP3X_GAIN_CTRL has
+ * ISP3X_MODULE_EN set.
  */
+/*
+ * Hardware bits of CAC_CTRL and LDCH_STS that are never written back:
+ * bit 31 (vendor ISP3X_SELF_FORCE_UPD / ISP3X_LDCH_FORCE_UPD, which vendor's
+ * CAC enable clears) and LDCH's map error flag.
+ */
+#define RKISP2_CAC_CTRL_FORCE_UPD	BIT(31)
+#define RKISP2_LDCH_STS_STATUS		(ISP3X_LDCH_MAP_ERR | ISP3X_LDCH_FORCE_UPD)
+
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT)
 
@@ -1447,12 +1469,14 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 
 	/*
 	 * Vendor isp_gain_enable() refuses to enable gain while LDCH is on
-	 * ("gain will affect ldch"). No LDCH handler exists yet, but match
-	 * it so the pair stays exclusive.
+	 * ("gain will affect ldch") and returns without writing GAIN_CTRL,
+	 * whatever the consumers; its __isp_isr_other_en() still runs the CNR
+	 * fallback.
 	 */
-	if (ctrl && (rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) &
-		     ISP3X_MODULE_EN))
-		ctrl = 0;
+	if (rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) & ISP3X_MODULE_EN) {
+		rkisp2_params_cnr_gain_fallback(params);
+		return;
+	}
 
 	if (ctrl)
 		ctrl |= ISP3X_MODULE_EN;
@@ -3007,6 +3031,268 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 	params->meas_stats |= RKISP2_MEAS_RAWAF;
 }
 
+/*
+ * CAC and LDCH meshes (phase 4). The geometry follows the uAPI comments of
+ * struct rkisp2_params_cac and struct rkisp2_params_ldch.
+ */
+static u32 rkisp2_cac_cells(u32 pixels)
+{
+	return (pixels + 126) >> 7;
+}
+
+static u32 rkisp2_ldch_hsize(u32 width)
+{
+	return ((width + 15) / 16 + 2) / 2;
+}
+
+static u32 rkisp2_ldch_vsize(u32 height)
+{
+	return (height + 7) / 8 + 1;
+}
+
+/*
+ * The mesh length in words an enabled block of this type must carry for a
+ * sink of width x height, or 0 if it cannot be enabled at all (LDCH in
+ * dual-ISP mode, or more than the uAPI cap).
+ */
+static u32 rkisp2_params_mesh_len(u16 type, u32 width, u32 height, bool unite)
+{
+	u32 len;
+
+	switch (type) {
+	case RKISP2_PARAMS_BLOCK_CAC:
+		len = rkisp2_cac_cells(width) * rkisp2_cac_cells(height) * 9 * 2;
+		return len <= RKISP2_CAC_MESH_MAX ? len : 0;
+	case RKISP2_PARAMS_BLOCK_LDCH:
+		if (unite)
+			return 0;
+		len = rkisp2_ldch_hsize(width) * rkisp2_ldch_vsize(height);
+		return len <= RKISP2_LDCH_MESH_MAX ? len : 0;
+	default:
+		return 0;
+	}
+}
+
+/* Both buffers of every core were allocated. */
+static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
+				     const struct rkisp2_params_mesh *mesh)
+{
+	unsigned int core;
+
+	for (core = 0; core < rkisp2_num_cores(params->rkisp2); core++)
+		if (!mesh->buf[core][0].vaddr || !mesh->buf[core][1].vaddr)
+			return false;
+	return true;
+}
+
+/*
+ * QBUF check of one block: an enabled CAC or LDCH block must carry exactly
+ * the mesh the ISP sink size gives, and the driver must have its buffers.
+ * Called from buf_prepare, before anything reaches the hardware.
+ */
+static int rkisp2_params_mesh_check(const struct rkisp2_params *params,
+				    const struct v4l2_isp_params_block_header *hdr,
+				    u32 width, u32 height)
+{
+	const struct rkisp2_params_mesh *mesh;
+	u32 len, want;
+
+	switch (hdr->type) {
+	case RKISP2_PARAMS_BLOCK_CAC:
+		mesh = &params->cac;
+		len = ((const struct rkisp2_params_cac *)hdr)->mesh_len;
+		break;
+	case RKISP2_PARAMS_BLOCK_LDCH:
+		mesh = &params->ldch;
+		len = ((const struct rkisp2_params_ldch *)hdr)->mesh_len;
+		break;
+	default:
+		return 0;
+	}
+
+	if (!(hdr->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return 0;
+
+	want = rkisp2_params_mesh_len(hdr->type, width, height,
+				      rkisp2_is_unite(params->rkisp2));
+	if (!want || len != want) {
+		dev_dbg(params->rkisp2->dev,
+			"block %u: mesh of %u words, %ux%u needs %u\n",
+			hdr->type, len, width, height, want);
+		return -EINVAL;
+	}
+
+	if (!rkisp2_params_mesh_ready(params, mesh))
+		return -ENOMEM;
+
+	return 0;
+}
+
+/*
+ * The buffer of @mesh this programming writes. A new params application
+ * takes the buffer the hardware is not pointed at; a second block of the
+ * same type in the same application overwrites the one the first block
+ * filled, which the hardware has not latched yet (the shadow update comes
+ * at the end of rkisp2_params_configure()).
+ */
+static unsigned int rkisp2_params_mesh_next(struct rkisp2_params *params,
+					    struct rkisp2_params_mesh *mesh)
+{
+	if (mesh->seq != params->apply_seq) {
+		mesh->cur = !mesh->cur;
+		mesh->seq = params->apply_seq;
+	}
+	return mesh->cur;
+}
+
+/*
+ * CAC. Vendor isp_cac_config() keeps the CAC_CTRL enable bit, adds the bypass
+ * and center bits, writes PSF_PARA (shift, cfg_num), the center and the 22
+ * strengths, points MI_LUT_CAC_RD_* at the mesh buffer and adds the LUT
+ * enable while on; isp_cac_enable() then clears the enable, LUT enable and
+ * force update bits and sets the enable and LUT enable. One CTRL write with
+ * that end state here. Per core in dual-ISP mode: the mesh columns, cfg_num,
+ * the sizes, the center x and the base (rkisp2_write_core()).
+ */
+static void rkisp2_params_cac(struct rkisp2_params *params,
+			      union rkisp2_params_block block)
+{
+	const struct rkisp2_params_cac *arg = block.cac;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	const struct v4l2_rect *sink = &rkisp2->resizer_devs[RKISP2_MAINPATH].sink_size;
+	struct rkisp2_params_mesh *mesh = &params->cac;
+	u32 cols, rows, ccols, first, start, cx, ctrl;
+	unsigned int core, i, n;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		ctrl = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
+		if (ctrl & ISP3X_CAC_EN)
+			rkisp2_write(rkisp2, ISP3X_CAC_CTRL,
+				     ctrl & ~(ISP3X_CAC_EN | ISP3X_CAC_LUT_EN |
+					      RKISP2_CAC_CTRL_FORCE_UPD));
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	if (arg->mesh_len != rkisp2_params_mesh_len(RKISP2_PARAMS_BLOCK_CAC,
+						    sink->width, sink->height,
+						    rkisp2_is_unite(rkisp2)) ||
+	    !rkisp2_params_mesh_ready(params, mesh)) {
+		dev_warn_ratelimited(rkisp2->dev,
+				     "CAC mesh does not fit %ux%u, block ignored\n",
+				     sink->width, sink->height);
+		return;
+	}
+
+	cols = rkisp2_cac_cells(sink->width);
+	rows = rkisp2_cac_cells(sink->height);
+
+	/* rkaiq's CAC grid is the big-mode one; HIST_BIG forces it too */
+	rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
+			      ISP3X_BIGMODE_MANUAL | ISP3X_BIGMODE_FORCE_EN);
+
+	n = rkisp2_params_mesh_next(params, mesh);
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		const struct rkisp2_dummy_buffer *buf = &mesh->buf[core][n];
+		u32 *dst = buf->vaddr;
+
+		ccols = cols;
+		first = 0;
+		cx = arg->center_x;
+		if (rkisp2_is_unite(rkisp2)) {
+			ccols = min(cols, rkisp2_cac_cells(rkisp2_core_width(rkisp2, core,
+									     sink->width)));
+			first = core ? cols - ccols : 0;
+			if (core) {
+				start = (rkisp2_unite_split(sink->width) -
+					 RKISP2_UNITE_EXTEND_PIXEL) / 4;
+				cx = cx > start ? cx - start : 0;
+			}
+		}
+
+		/* Two planes (R, B) of rows lines; this core's columns of each. */
+		for (i = 0; i < rows * 2; i++)
+			memcpy(dst + i * ccols * 9, &arg->mesh[(i * cols + first) * 9],
+			       ccols * 9 * sizeof(u32));
+
+		rkisp2_write_core(rkisp2, core, ISP3X_CAC_PSF_PARA,
+				  (arg->psf_sft_bit & 0xff) |
+				  ((ccols * rows) & 0x7ff) << 8);
+		rkisp2_write_core(rkisp2, core, ISP3X_CAC_STRENGTH_CENTER,
+				  RKISP2_CIF_ISP_PACK_2SHORT(cx, arg->center_y));
+		for (i = 0; i < RKISP2_CAC_STRENGTH_NUM / 2; i++)
+			rkisp2_write_core(rkisp2, core, ISP3X_CAC_STRENGTH0 + 4 * i,
+					  RKISP2_CIF_ISP_PACK_2SHORT(arg->strength[2 * i],
+								     arg->strength[2 * i + 1]));
+		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_BASE,
+				  buf->dma_addr);
+		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_H_WSIZE,
+				  ccols * 9);
+		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_V_SIZE,
+				  rows * 2);
+		rkisp2_write_core(rkisp2, core, ISP3X_CAC_CTRL,
+				  ISP3X_CAC_EN | ISP3X_CAC_LUT_EN |
+				  (arg->bypass_en & 1) << 1 |
+				  (arg->center_en & 1) << 3);
+	}
+}
+
+/*
+ * LDCH. Vendor isp_ldch_config() points MI_LUT_LDCH_RD_* at the mesh and
+ * isp_ldch_enable() sets or clears LDCH_STS bit 0 (a read-modify-write).
+ * LDCH_STS bit 29 (map error) and bit 31 (force update) are hardware bits
+ * and are never written back. Single ISP only (rejected at QBUF in dual-ISP
+ * mode, see struct rkisp2_params_ldch).
+ */
+static void rkisp2_params_ldch(struct rkisp2_params *params,
+			       union rkisp2_params_block block)
+{
+	const struct rkisp2_params_ldch *arg = block.ldch;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	const struct v4l2_rect *sink = &rkisp2->resizer_devs[RKISP2_MAINPATH].sink_size;
+	struct rkisp2_params_mesh *mesh = &params->ldch;
+	const struct rkisp2_dummy_buffer *buf;
+	u32 sts;
+
+	sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) & ~RKISP2_LDCH_STS_STATUS;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts & ~ISP3X_LDCH_EN);
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	if (rkisp2_read(rkisp2, ISP3X_GAIN_CTRL) & ISP3X_MODULE_EN) {
+		dev_warn_ratelimited(rkisp2->dev,
+				     "LDCH needs the gain module off, block ignored\n");
+		return;
+	}
+
+	if (arg->mesh_len != rkisp2_params_mesh_len(RKISP2_PARAMS_BLOCK_LDCH,
+						    sink->width, sink->height,
+						    rkisp2_is_unite(rkisp2)) ||
+	    !rkisp2_params_mesh_ready(params, mesh)) {
+		dev_warn_ratelimited(rkisp2->dev,
+				     "LDCH mesh does not fit %ux%u, block ignored\n",
+				     sink->width, sink->height);
+		return;
+	}
+
+	buf = &mesh->buf[0][rkisp2_params_mesh_next(params, mesh)];
+	memcpy(buf->vaddr, arg->mesh, arg->mesh_len * sizeof(u32));
+
+	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_BASE, buf->dma_addr);
+	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_H_WSIZE,
+		     rkisp2_ldch_hsize(sink->width));
+	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE,
+		     rkisp2_ldch_vsize(sink->height));
+	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -3018,6 +3304,7 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 
 	buf->vb.sequence = params->rkisp2->isp.frame_sequence + 1;
 	cfg = buf->cfg;
+	params->apply_seq++;
 
 	max_offset = cfg->data_size;
 
@@ -3253,6 +3540,49 @@ static void rkisp2_params_vb2_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irq(&params->buf_lock);
 }
 
+/*
+ * The mesh blocks of a validated buffer: see rkisp2_params_mesh_check(). The
+ * sink size is the ISP's active sink format, the one stream start programs.
+ */
+static int rkisp2_params_check_meshes(struct rkisp2_params *params,
+				      const struct v4l2_isp_params_buffer *cfg)
+{
+	struct v4l2_subdev_format fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+		.pad = RKISP2_ISP_PAD_SINK_VIDEO_DMA_0,
+	};
+	bool have_fmt = false;
+	size_t offset = 0;
+	int ret;
+
+	/* The validator checked that the blocks tile data_size exactly. */
+	while (offset < cfg->data_size) {
+		const struct v4l2_isp_params_block_header *hdr =
+			(const void *)&cfg->data[offset];
+
+		offset += hdr->size;
+		if ((hdr->type != RKISP2_PARAMS_BLOCK_CAC &&
+		     hdr->type != RKISP2_PARAMS_BLOCK_LDCH) ||
+		    !(hdr->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+			continue;
+
+		if (!have_fmt) {
+			ret = v4l2_subdev_call_state_active(&params->rkisp2->isp.sd,
+							    pad, get_fmt, &fmt);
+			if (ret)
+				return ret;
+			have_fmt = true;
+		}
+
+		ret = rkisp2_params_mesh_check(params, hdr, fmt.format.width,
+					       fmt.format.height);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int rkisp2_params_vb2_buf_prepare(struct vb2_buffer *vb)
 {
 	struct rkisp2_params *params = vb->vb2_queue->drv_priv;
@@ -3269,13 +3599,21 @@ static int rkisp2_params_vb2_buf_prepare(struct vb2_buffer *vb)
 
 	/*
 	 * Copy the parameters buffer to the internal scratch buffer to avoid
-	 * userspace modifying the buffer content while the driver processes it.
+	 * userspace modifying the buffer content while the driver processes it,
+	 * and validate the copy: it is what rkisp2_params_configure() applies,
+	 * and the mesh lengths checked here bound the copies the mesh handlers
+	 * make in the interrupt handler.
 	 */
 	memcpy(params_buf->cfg, cfg, payload_size);
 
-	return v4l2_isp_params_validate_buffer(params->rkisp2->dev, vb, cfg,
-				rkisp2_params_block_types_info,
-				ARRAY_SIZE(rkisp2_params_block_types_info));
+	ret = v4l2_isp_params_validate_buffer(params->rkisp2->dev, vb,
+					      params_buf->cfg,
+					      rkisp2_params_block_types_info,
+					      ARRAY_SIZE(rkisp2_params_block_types_info));
+	if (ret)
+		return ret;
+
+	return rkisp2_params_check_meshes(params, params_buf->cfg);
 }
 
 static void rkisp2_params_vb2_stop_streaming(struct vb2_queue *vq)
@@ -3343,6 +3681,56 @@ static int rkisp2_params_init_vb2_queue(struct vb2_queue *q,
 	return vb2_queue_init(q);
 }
 
+/*
+ * The two DMA buffers per core of one mesh, at the uAPI cap. Device-managed,
+ * like the 3D LUT buffers: they exist from registration until the device is
+ * released, after its video nodes are unregistered and streaming has
+ * stopped, so the hardware is never left pointing at a freed mesh, also
+ * across stream restarts with the module still enabled. On failure the
+ * buffers already allocated are freed and the mesh blocks are rejected at
+ * QBUF; nothing else depends on them.
+ */
+static void rkisp2_params_mesh_alloc(struct rkisp2_params *params,
+				     struct rkisp2_params_mesh *mesh,
+				     u32 words, const char *name)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	unsigned int core, n;
+
+	/* The unwind below frees every slot: start from empty ones. */
+	memset(mesh->buf, 0, sizeof(mesh->buf));
+	mesh->size = PAGE_ALIGN(words * sizeof(u32));
+	mesh->cur = 0;
+	mesh->seq = 0;
+	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
+		for (n = 0; n < 2; n++) {
+			struct rkisp2_dummy_buffer *buf = &mesh->buf[core][n];
+
+			buf->vaddr = dmam_alloc_coherent(rkisp2->dev, mesh->size,
+							 &buf->dma_addr,
+							 GFP_KERNEL);
+			if (!buf->vaddr)
+				goto err;
+			buf->size = mesh->size;
+		}
+	}
+	return;
+
+err:
+	dev_warn(rkisp2->dev, "no %s mesh buffers, %s blocks are rejected\n",
+		 name, name);
+	for (core = 0; core < ARRAY_SIZE(mesh->buf); core++) {
+		for (n = 0; n < 2; n++) {
+			struct rkisp2_dummy_buffer *buf = &mesh->buf[core][n];
+
+			if (buf->vaddr)
+				dmam_free_coherent(rkisp2->dev, mesh->size,
+						   buf->vaddr, buf->dma_addr);
+			buf->vaddr = NULL;
+		}
+	}
+}
+
 int rkisp2_params_register(struct rkisp2_device *rkisp2)
 {
 	struct rkisp2_params *params = &rkisp2->params;
@@ -3368,6 +3756,10 @@ int rkisp2_params_register(struct rkisp2_device *rkisp2)
 			dev_warn(rkisp2->dev, "no 3D LUT buffer %u\n", i);
 	}
 	params->lut3d_idx = 0;
+
+	rkisp2_params_mesh_alloc(params, &params->cac, RKISP2_CAC_MESH_MAX, "CAC");
+	rkisp2_params_mesh_alloc(params, &params->ldch, RKISP2_LDCH_MESH_MAX,
+				 "LDCH");
 
 	mutex_init(&node->vlock);
 	INIT_LIST_HEAD(&params->params);

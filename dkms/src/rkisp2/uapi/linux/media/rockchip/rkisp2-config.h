@@ -466,6 +466,8 @@ struct rkisp2_stats_dhaz {
  * @RKISP2_PARAMS_BLOCK_RAWAE2: Big AE window 2 (RAWAE_BIG3 registers)
  * @RKISP2_PARAMS_BLOCK_RAWAE3: Big AE window 3 (RAWAE_BIG1 registers)
  * @RKISP2_PARAMS_BLOCK_RAWAF: Auto focus measure (RAWAF)
+ * @RKISP2_PARAMS_BLOCK_CAC: Chromatic aberration correction (PSF mesh DMA)
+ * @RKISP2_PARAMS_BLOCK_LDCH: Horizontal lens distortion correction (mesh DMA)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -501,6 +503,8 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_RAWAE2,
 	RKISP2_PARAMS_BLOCK_RAWAE3,
 	RKISP2_PARAMS_BLOCK_RAWAF,
+	RKISP2_PARAMS_BLOCK_CAC,
+	RKISP2_PARAMS_BLOCK_LDCH,
 };
 
 /**
@@ -2302,6 +2306,125 @@ struct rkisp2_params_af {
 	__u8 reserved[3];
 } __attribute__((aligned(8)));
 
+/*
+ * Mesh blocks. Both meshes are read by the ISP's own DMA
+ * (MI_LUT_CAC_RD_*, MI_LUT_LDCH_RD_*). The block carries the mesh words
+ * (no buffer fd, no pointer); on enable the driver copies the first
+ * @mesh_len words into one of two driver-owned DMA buffers per core and
+ * points the hardware at it, alternating, so a new mesh is never written
+ * into the buffer the ISP is reading. v4l2-isp checks every block's size
+ * against one fixed size, so @mesh is a fixed array at the cap below, not a
+ * flexible array; only @mesh_len words are used.
+ *
+ * buf_prepare (QBUF) fails, and nothing reaches the hardware, when an
+ * enabled block has @mesh_len 0, more than the cap, or not exactly the
+ * length the ISP sink size gives (see each block). A block applied in a
+ * stream whose sink size no longer gives that length (the format changed
+ * after QBUF) is ignored with a warning. A block without the enable flag
+ * does not need a mesh: DISABLE may be sent as the header alone.
+ *
+ * Copying the mesh happens in the frame-end interrupt (up to the cap: 75
+ * KB for CAC, 258 KB for LDCH). Send the block when the mesh changes, not
+ * with every frame: an absent block leaves the module and its mesh as they
+ * are.
+ */
+
+/* 128-pixel PSF grid on a 4672 x 3504 frame: 37 x 28 points */
+#define RKISP2_CAC_GRID_MAX		(37 * 28)
+/* 9 words per PSF point, two channels (R, B) */
+#define RKISP2_CAC_MESH_MAX		(RKISP2_CAC_GRID_MAX * 9 * 2)
+#define RKISP2_CAC_STRENGTH_NUM		22
+
+/**
+ * struct rkisp2_params_cac - Chromatic aberration correction (CAC)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_CAC`.
+ * Fields are those vendor isp_cac_config() writes (isp3x_cac_cfg), with the
+ * PSF table in @mesh instead of a buffer fd. The driver derives vendor's
+ * cfg_num, hsize and vsize from the ISP sink size: the PSF grid is one
+ * point per 128 x 128 pixels (rkaiq's big-mode CAC scale; the handler
+ * forces the ISP big mode on, as the big histogram blocks already do), so
+ * for a sink of W x H
+ *
+ *	cols = (W + 126) / 128, rows = (H + 126) / 128
+ *	@mesh_len = cols * rows * 9 * 2
+ *
+ * laid out as rkaiq writes it: the R plane, then the B plane, each rows
+ * lines of cols * 9 words.
+ *
+ * Dual-ISP mode: each core gets cols_c = (core input width + 126) / 128
+ * columns, the left core the first cols_c * 9 words of every line and the
+ * right core the last (rkaiq CacAlgoAdaptor::Prepare). The right core's
+ * @center_x is reduced by its input start / 4, clamped at 0 (rkaiq).
+ *
+ * Enable writes the parameters, the mesh base and sizes, then CAC_CTRL
+ * with the enable and LUT enable bits (vendor's end state). Disable clears
+ * those two bits and keeps @bypass_en and @center_en.
+ *
+ * @header: The RkISP2 parameters block header
+ * @mesh_len: Mesh words used (see above)
+ * @strength: Strength table, 11 bits each
+ * @center_x: Optical center x (CAC_STRENGTH_CENTER low half, rkaiq units)
+ * @center_y: Optical center y (high half)
+ * @bypass_en: Bypass, 1 bit
+ * @center_en: Use the optical center, 1 bit
+ * @psf_sft_bit: PSF shift, 8 bits
+ * @reserved: must be 0
+ * @mesh: PSF table words
+ */
+struct rkisp2_params_cac {
+	struct v4l2_isp_params_block_header header;
+	__u32 mesh_len;
+	__u16 strength[RKISP2_CAC_STRENGTH_NUM];
+	__u16 center_x;
+	__u16 center_y;
+	__u8 bypass_en;
+	__u8 center_en;
+	__u8 psf_sft_bit;
+	__u8 reserved;
+	__u32 mesh[RKISP2_CAC_MESH_MAX];
+} __attribute__((aligned(8)));
+
+/* (4672 + 15) / 16 + 2 halved: 147 words a line; (3504 + 7) / 8 + 1 lines */
+#define RKISP2_LDCH_MESH_MAX		(147 * 439 + 1)
+
+/**
+ * struct rkisp2_params_ldch - Horizontal lens distortion correction (LDCH)
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_LDCH`.
+ * Vendor isp_ldch_config() takes only a mesh (buffer fd, hsize, vsize) and
+ * isp_ldch_enable() sets LDCH_STS bit 0. The driver derives hsize and
+ * vsize from the ISP sink size as vendor's rkisp_init_mesh_buf() does:
+ *
+ *	hsize = ((W + 15) / 16 + 2) / 2 words, vsize = (H + 7) / 8 + 1 lines
+ *	@mesh_len = hsize * vsize
+ *
+ * The words are rkaiq's mesh as written to its buffer (two 16-bit samples
+ * per word).
+ *
+ * Single ISP only. In dual-ISP mode rkaiq generates a separate mesh per
+ * core from that core's input rectangle with a closed generator, and the
+ * mesh samples are source positions, so a column slice of a full-frame
+ * mesh is not known to be valid for the right core. buf_prepare rejects an
+ * enabled block in dual-ISP mode.
+ *
+ * LDCH and the ISP gain module are exclusive (vendor isp_gain_enable()
+ * refuses gain while LDCH is on). An enable while ISP3X_GAIN_CTRL has the
+ * module enable is ignored with a warning; send GAIN with BLOCK_DISABLE
+ * first. Disable clears LDCH_STS bit 0 only.
+ *
+ * @header: The RkISP2 parameters block header
+ * @mesh_len: Mesh words used (see above)
+ * @reserved: must be 0
+ * @mesh: Mesh words
+ */
+struct rkisp2_params_ldch {
+	struct v4l2_isp_params_block_header header;
+	__u32 mesh_len;
+	__u32 reserved;
+	__u32 mesh[RKISP2_LDCH_MESH_MAX];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -2331,6 +2454,8 @@ struct rkisp2_params_af {
 	sizeof(struct rkisp2_params_3dlut)			+\
 	sizeof(struct rkisp2_params_rawawb)			+\
 	sizeof(struct rkisp2_params_ae_big) * 3		+\
-	sizeof(struct rkisp2_params_af))
+	sizeof(struct rkisp2_params_af)				+\
+	sizeof(struct rkisp2_params_cac)			+\
+	sizeof(struct rkisp2_params_ldch))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */

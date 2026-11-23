@@ -378,6 +378,26 @@ struct rkisp2_params_lut3d_buf {
 #define RKISP2_PARAMS_LUT3D_SIZE	(9 * 9 * 9 * 4)
 
 /*
+ * A CAC or LDCH mesh: two DMA buffers per core, each as big as the uAPI cap
+ * (RKISP2_CAC_MESH_MAX / RKISP2_LDCH_MESH_MAX words), allocated with the
+ * device at registration and freed with it, so no buffer the hardware may
+ * still read is ever freed while the device exists (see
+ * rkisp2_params_mesh_alloc()).
+ *
+ * @buf:	[core][n]; vaddr NULL when allocation failed (the block is then
+ *		rejected at QBUF)
+ * @size:	bytes in each buffer
+ * @cur:	the buffer the hardware was last pointed at
+ * @seq:	rkisp2_params.apply_seq of that programming
+ */
+struct rkisp2_params_mesh {
+	struct rkisp2_dummy_buffer buf[2][2];
+	u32 size;
+	unsigned int cur;
+	u32 seq;
+};
+
+/*
  * Measurement engines whose stats block is in the stats buffer
  * (struct rkisp2_params.meas_stats). A Phase 3 params block sets its bit
  * when it enables the engine and clears it on disable; the stats ISR emits
@@ -409,6 +429,9 @@ struct rkisp2_params_lut3d_buf {
  * @afaemode:			the RAWAF block has AF-AE mode on: RAWAE_BIG1 is
  *				AF's AE window and RAWAE3 blocks are ignored
  *				(vendor afaemode_en); cleared at stream start
+ * @apply_seq:			incremented once per rkisp2_params_configure()
+ * @cac:			CAC mesh buffers
+ * @ldch:			LDCH mesh buffers
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -429,6 +452,10 @@ struct rkisp2_params {
 	unsigned int lut3d_idx;
 	u32 meas_stats;
 	bool afaemode;
+
+	u32 apply_seq;
+	struct rkisp2_params_mesh cac;
+	struct rkisp2_params_mesh ldch;
 };
 
 /*
