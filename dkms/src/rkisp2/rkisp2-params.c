@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/build_bug.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/dma-mapping.h>
 #include <linux/math.h>
 #include <linux/string.h>
@@ -3116,6 +3117,23 @@ static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
 }
 
 /*
+ * LDCH stops the ISP on this driver: the first LDCH frame completes, then
+ * LDCH_STS reports MAP_ERR (bit 29) and no further frame ends arrive until
+ * the stream stops (board phase4a2, phase4b and phase4c, with and without
+ * the pre-read guard, with one mesh and with two). The mesh, its sizes and
+ * the registers match vendor and rkaiq; the remaining difference is that
+ * this driver forces a shadow update for every params buffer, which
+ * vendor's single-sensor path never does while streaming. Until that is
+ * resolved an enabled LDCH block is rejected at QBUF, so userspace cannot
+ * stall the camera. ldch_experimental=1 (load time only) lets it through
+ * for board tests. See docs/isp30-params-handoff.md.
+ */
+static bool ldch_experimental;
+module_param(ldch_experimental, bool, 0444);
+MODULE_PARM_DESC(ldch_experimental,
+		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
+
+/*
  * QBUF check of one block: an enabled CAC or LDCH block must carry exactly
  * the mesh the ISP sink size gives, and the driver must have its buffers.
  * Called from buf_prepare, before anything reaches the hardware.
@@ -3142,6 +3160,12 @@ static int rkisp2_params_mesh_check(const struct rkisp2_params *params,
 
 	if (!(hdr->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return 0;
+
+	if (hdr->type == RKISP2_PARAMS_BLOCK_LDCH && !ldch_experimental) {
+		dev_warn_ratelimited(params->rkisp2->dev,
+				     "LDCH unsupported: stalls the ISP (MAP_ERR), see docs; block rejected\n");
+		return -EINVAL;
+	}
 
 	want = rkisp2_params_mesh_len(hdr->type, width, height,
 				      rkisp2_is_unite(params->rkisp2));
