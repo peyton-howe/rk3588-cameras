@@ -53,6 +53,7 @@ ldch_mode N"), and warns once per stream at the first frame end that sees
 |---|---|---|
 | 0 | every params buffer | pre-read guard: `LDCH_STS` bit 0 set for the update, 50 us, cleared (8ae1c5e) |
 | 1 | none while LDCH is on or a buffer changes it (vendor single sensor) | `LDCH_STS` bit 0 stays set |
+| 2 | only for the buffer that enables LDCH from off, none while it is on | bit 0 stays set; one pre-read at the enable, then frame-end pre-reads only (vendor stream start) |
 
 Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
 `ISP_CTRL1`, `ISP_RIS`, `ISP_ERR`, `ISP_FLAGS_SHD`, `MI_CTRL`, `MI_STATUS`,
