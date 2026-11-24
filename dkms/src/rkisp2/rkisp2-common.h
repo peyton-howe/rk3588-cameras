@@ -587,6 +587,20 @@ struct rkisp2_resizer {
 	const struct v4l2_format_info *source_fmt_info;
 };
 
+/*
+ * struct rkisp2_irq_guard - interrupt storm guard of one line
+ *
+ * @window_ns:	start of the current counting window (ktime_get_mono_fast_ns())
+ * @count:	handler entries in that window
+ * @tripped:	the storm was reported and every ISP interrupt masked; the
+ *		handler returns IRQ_NONE until the next stream start
+ */
+struct rkisp2_irq_guard {
+	u64 window_ns;
+	u32 count;
+	bool tripped;
+};
+
 struct rkisp2_debug {
 	struct dentry *debugfs_dir;
 	unsigned long data_loss;
@@ -639,6 +653,7 @@ struct rkisp2_debug {
  * @info:	   version-specific ISP information
  * @irqs:          IRQ line numbers
  * @irqs_enabled:  the hardware is enabled and can cause interrupts
+ * @irq_guard:	   interrupt storm guard per line (rkisp2_irq_storm_guard())
  */
 struct rkisp2_device {
 	void __iomem *base_addr;
@@ -667,6 +682,7 @@ struct rkisp2_device {
 	const struct rkisp2_info *info;
 	int irqs[RKISP2_NUM_IRQS];
 	bool irqs_enabled;
+	struct rkisp2_irq_guard irq_guard[RKISP2_NUM_IRQS];
 };
 
 /*
@@ -882,6 +898,8 @@ void rkisp2_sd_adjust_crop(struct v4l2_rect *crop,
 const struct rkisp2_mbus_info *rkisp2_mbus_info_get_by_code(u32 mbus_code);
 
 /* irq handlers */
+bool rkisp2_irq_storm_guard(struct rkisp2_device *rkisp2,
+			    enum rkisp2_irq_line line);
 irqreturn_t rkisp2_isp_isr(int irq, void *ctx);
 irqreturn_t rkisp2_capture_isr(int irq, void *ctx);
 irqreturn_t rkisp2_mipi_isr(int irq, void *ctx);

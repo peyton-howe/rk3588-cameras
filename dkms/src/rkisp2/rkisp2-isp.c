@@ -11,6 +11,7 @@
 
 #include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/videodev2.h>
 #include <linux/vmalloc.h>
@@ -720,6 +721,8 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	isp->frame_sequence = -1;
+	/* The interrupts are masked until rkisp2_config_cif(). */
+	memset(rkisp2->irq_guard, 0, sizeof(rkisp2->irq_guard));
 
 	sd_state = v4l2_subdev_lock_and_get_active_state(sd);
 
@@ -862,6 +865,139 @@ static void rkisp2_isp_queue_event_sof(struct rkisp2_isp *isp)
 }
 
 /*
+ * Interrupt storm guard. A healthy stream enters each handler a few times
+ * per frame (isp_irq: V_START and FRAME; mi_irq: one or two frame ends), at
+ * most ~1,500 times a second at the 300 fps ceiling: 15 per 10 ms. The
+ * board saw two storms: ~106k/s (1,060 per 10 ms) while the 3A done bits
+ * held isp_irq, which a stream survived, and ~1M/s (~10,000 per 10 ms, the
+ * rate a ~1 us handler allows on one CPU) after a 3DNR stall, which needed
+ * a power cycle. 5,000 entries in 10 ms (500k/s) is 300 times the busiest
+ * healthy stream and 4.7 times the 3A hold, and trips within about 5 ms of
+ * a storm like the second one; ~10,000 would sit right at its rate and
+ * could miss it.
+ */
+#define RKISP2_IRQ_STORM_WINDOW_NS	(10 * NSEC_PER_MSEC)
+#define RKISP2_IRQ_STORM_MAX		5000
+
+/* Count one handler entry at @now; true above the storm rate. */
+static bool rkisp2_irq_storm(struct rkisp2_irq_guard *g, u64 now)
+{
+	if (now - g->window_ns >= RKISP2_IRQ_STORM_WINDOW_NS) {
+		g->window_ns = now;
+		g->count = 0;
+	}
+	return ++g->count > RKISP2_IRQ_STORM_MAX;
+}
+
+/*
+ * Record the state of a stream that may be wedged, before anything clears
+ * it: frame counters, ISP, 3A and MI interrupt status, BAY3D, and the raw
+ * read (rawrd) and stats queues. KERN_ERR for a storm (it passes a quiet
+ * console and reaches the serial log), KERN_INFO at stream stop. Left core
+ * only in dual-ISP mode.
+ */
+static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
+				  const char *why)
+{
+	static DEFINE_RATELIMIT_STATE(storm_rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const char *level = storm ? KERN_ERR : KERN_INFO;
+	size_t queued[RKISP2_RAWRD_MAX] = { }, free_stats;
+	bool streaming[RKISP2_RAWRD_MAX] = { };
+	bool curr[RKISP2_RAWRD_MAX] = { };
+	unsigned long flags;
+	unsigned int i;
+
+	if (storm && !__ratelimit(&storm_rs))
+		return;
+
+	for (i = 0; i < rkisp2->dmarx.num_chans && i < RKISP2_RAWRD_MAX; i++) {
+		struct rkisp2_dmarx_chan *chan = &rkisp2->dmarx.chan[i];
+
+		spin_lock_irqsave(&chan->buf_lock, flags);
+		queued[i] = list_count_nodes(&chan->buf_queue);
+		curr[i] = chan->curr_buf;
+		streaming[i] = chan->streaming;
+		spin_unlock_irqrestore(&chan->buf_lock, flags);
+	}
+	spin_lock_irqsave(&rkisp2->stats.lock, flags);
+	free_stats = list_count_nodes(&rkisp2->stats.stat);
+	spin_unlock_irqrestore(&rkisp2->stats.lock, flags);
+
+	dev_printk(level, rkisp2->dev,
+		   "%s: complete_frames %lu frame_sequence %u, ISP RIS 0x%08x MIS 0x%08x IMSC 0x%08x ERR 0x%08x CTRL 0x%08x CTRL1 0x%08x FLAGS_SHD 0x%08x, 3A RIS 0x%08x MIS 0x%08x IMSC 0x%08x\n",
+		   why, rkisp2->debug.complete_frames,
+		   rkisp2->isp.frame_sequence,
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_FLAGS_SHD),
+		   rkisp2_read(rkisp2, ISP_ISP3A_RIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_MIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_IMSC));
+	dev_printk(level, rkisp2->dev,
+		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu\n",
+		   why,
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_STATUS),
+		   rkisp2_read(rkisp2, ISP3X_MI_WR_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_MI_RD_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_MI_ST),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_RO_CNT),
+		   READ_ONCE(rkisp2->params.bay3d.state),
+		   streaming[0], curr[0], queued[0],
+		   streaming[1], curr[1], queued[1],
+		   streaming[2], curr[2], queued[2], free_stats);
+}
+
+/* Mask and clear every ISP interrupt source, on both cores. */
+static void rkisp2_irq_storm_mask(struct rkisp2_device *rkisp2)
+{
+	rkisp2_write(rkisp2, RKISP2_CIF_ISP_IMSC, 0);
+	rkisp2_write(rkisp2, ISP_ISP3A_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MI_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MIPI_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_ISP_ICR, ~0);
+	rkisp2_write(rkisp2, ISP_ISP3A_ICR, ~0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MI_ICR, ~0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MIPI_ICR, ~0);
+}
+
+/*
+ * Called at every entry of an interrupt handler. Above the storm rate,
+ * report once with the stall registers, mask every ISP interrupt source
+ * so that the CPU survives, and return true: the handler then returns
+ * IRQ_NONE until the next stream start. If the line keeps firing anyway
+ * (a source this does not mask), the kernel's spurious interrupt detector
+ * sees only IRQ_NONE and disables the line ("nobody cared").
+ */
+bool rkisp2_irq_storm_guard(struct rkisp2_device *rkisp2,
+			    enum rkisp2_irq_line line)
+{
+	struct rkisp2_irq_guard *g = &rkisp2->irq_guard[line];
+
+	if (g->tripped)
+		return true;
+	if (!rkisp2_irq_storm(g, ktime_get_mono_fast_ns()))
+		return false;
+
+	g->tripped = true;
+	dev_err_ratelimited(rkisp2->dev,
+			    "interrupt storm on %s: over %u entries in 10 ms, masking all ISP interrupts until the stream stops\n",
+			    line == RKISP2_IRQ_ISP ? "isp_irq" : "mi_irq",
+			    RKISP2_IRQ_STORM_MAX);
+	rkisp2_isp_dump_state(rkisp2, true, "storm");
+	rkisp2_irq_storm_mask(rkisp2);
+	return true;
+}
+
+/*
  * The 3A engines' done interrupts share isp_irq with the ISP's own: vendor's
  * isp_irq_hdl() reads ISP_ISP3A_MIS beside ISP_MIS (hw.c:296-301). Like
  * vendor for Bayer output (rkisp.c:1968-1980), this driver unmasks none of
@@ -899,6 +1035,8 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 	bool isr_3a;
 
 	if (!rkisp2->irqs_enabled)
+		return IRQ_NONE;
+	if (rkisp2_irq_storm_guard(rkisp2, RKISP2_IRQ_ISP))
 		return IRQ_NONE;
 
 	isr_3a = rkisp2_isp_isr_3a(rkisp2);

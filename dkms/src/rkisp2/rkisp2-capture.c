@@ -756,6 +756,8 @@ irqreturn_t rkisp2_capture_isr(int irq, void *ctx)
 
 	if (!rkisp2->irqs_enabled)
 		return IRQ_NONE;
+	if (rkisp2_irq_storm_guard(rkisp2, RKISP2_IRQ_MI))
+		return IRQ_NONE;
 
 	if (rkisp2->unite_base) {
 		u32 left = readl(rkisp2->base_addr + RKISP2_CIF_MI_RIS);

@@ -112,3 +112,18 @@ ISP stopped before its frame end. The handler now also reads `ISP_3A_MIS`;
 a pending bit there means a 3A interrupt was unmasked by mistake: it is
 cleared, the 3A mask is zeroed again, debugfs `stats3a_irq` counts it and
 the kernel log says "unexpected 3A interrupt".
+
+**Storm guard.** Both handlers count their entries in 10 ms windows. Above
+5,000 entries in 10 ms (500k/s; a healthy stream needs at most ~15, the
+old 3A hold gave ~1,060, the 3DNR stall storm ~10,000) the handler logs at
+KERN_ERR, which reaches a `quiet` serial console:
+
+    interrupt storm on isp_irq: over 5000 entries in 10 ms, masking all ISP interrupts until the stream stops
+    storm: complete_frames ... ISP RIS ... MIS ... ERR ... 3A RIS ... MIS ... IMSC ...
+    storm: MI RIS ... STATUS ... BAY3D CTRL ... MI_ST ... RO_CNT ... rawrd0-2 streaming/curr/queued ...
+
+then masks and clears every ISP, 3A, MI and MIPI interrupt on both cores and
+returns `IRQ_NONE` until the next stream start. The stream is dead at that
+point; stop it. If the line kept firing anyway, the kernel would see only
+`IRQ_NONE` and disable it ("irq N: nobody cared"); the module then has to be
+reloaded or the board rebooted.
