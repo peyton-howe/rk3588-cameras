@@ -341,7 +341,7 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  */
 #define RKISP2_LDCH_F_TWO_STEP		BIT(3)
 /* The highest ldch_mode */
-#define RKISP2_LDCH_MODE_MAX		3
+#define RKISP2_LDCH_MODE_MAX		4
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
@@ -3202,6 +3202,8 @@ static u32 rkisp2_ldch_mode_flags(u32 mode)
 	case 3:		/* mode 1 with the mesh latched a frame before the enable */
 		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON |
 		       RKISP2_LDCH_F_TWO_STEP;
+	case 4:		/* mode 2 with the mesh latched a frame before the enable */
+		return RKISP2_LDCH_F_LATCH_ON | RKISP2_LDCH_F_TWO_STEP;
 	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
 	default:
 		return RKISP2_LDCH_F_GUARD;

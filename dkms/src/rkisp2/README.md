@@ -55,6 +55,7 @@ ldch_mode N"), and warns once per stream at the first frame end that sees
 | 1 | none while LDCH is on or a buffer changes it (vendor single sensor) | `LDCH_STS` bit 0 stays set |
 | 2 | only for the buffer that enables LDCH from off, none while it is on | bit 0 stays set; one pre-read at the enable, then frame-end pre-reads only (vendor stream start) |
 | 3 | as mode 1 | two-step enable: the LDCH buffer writes base/sizes with bit 0 clear, the next buffer sets bit 0 (after writing `MAP_ERR` back if it reads set) |
+| 4 | as mode 2 (the mesh buffer and the enable buffer are both forced, LDCH off before each) | two-step enable as mode 3 |
 
 Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
 `ISP_CTRL1`, `ISP_RIS`, `ISP_ERR`, `ISP_FLAGS_SHD`, `MI_CTRL`, `MI_STATUS`,
