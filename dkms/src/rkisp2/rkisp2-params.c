@@ -936,7 +936,7 @@ static void rkisp2_params_ae_lite(struct rkisp2_params *params,
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP_RAWAE_LITE_CTRL,
 					ISP3X_RAWAE_LITE_EN);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAE_CH0);
+		params->meas_3a &= ~ISP2X_3A_RAWAE_CH0;
 		return;
 	}
 
@@ -975,7 +975,7 @@ static void rkisp2_params_ae_lite(struct rkisp2_params *params,
 	rkisp2_param_set_bits(params, ISP_RAWAE_LITE_CTRL,
 			      control);
 	/* TODO figure out CH1 and CH2 */
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAE_CH0);
+	params->meas_3a |= ISP2X_3A_RAWAE_CH0;
 }
 
 static void rkisp2_params_hist_lite(struct rkisp2_params *params,
@@ -987,7 +987,7 @@ static void rkisp2_params_hist_lite(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP_RAWHIST_LITE_BASE, ISP_RAWHIST_CTRL_EN);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWHIST_CH0);
+		params->meas_3a &= ~ISP2X_3A_RAWHIST_CH0;
 		return;
 	}
 
@@ -1045,7 +1045,7 @@ static void rkisp2_params_hist_lite(struct rkisp2_params *params,
 		  ISP_RAWHIST_CTRL_DATA_SEL(arg->data_sel);
 	rkisp2_write(params->rkisp2, ISP_RAWHIST_LITE_CTRL, control);
 	// I think you can choose the channels in VI_ISP_PATH
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWHIST_CH0);
+	params->meas_3a |= ISP2X_3A_RAWHIST_CH0;
 }
 
 static void rkisp2_params_hist_big(struct rkisp2_params *params,
@@ -1074,7 +1074,7 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ctrl, ISP_RAWHIST_CTRL_EN);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWHIST_BIG);
+		params->meas_3a &= ~ISP2X_3A_RAWHIST_BIG;
 		return;
 	}
 
@@ -1149,7 +1149,7 @@ static void rkisp2_params_hist_big(struct rkisp2_params *params,
 		  ISP_RAWHIST_CTRL_DATA_SEL(arg->data_sel) |
 		  (arg->window_num & ISP_RAWHIST_BIG_CTRL_WND_MASK);
 	rkisp2_write(params->rkisp2, ctrl, control);
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWHIST_BIG);
+	params->meas_3a |= ISP2X_3A_RAWHIST_BIG;
 }
 
 static void rkisp2_params_awb_meas(struct rkisp2_params *params,
@@ -1163,7 +1163,7 @@ static void rkisp2_params_awb_meas(struct rkisp2_params *params,
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_param_clear_bits(params, ISP3X_RAWAWB_CTRL,
 					ISP3X_RAWAWB_CTRL_EN);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+		params->meas_3a &= ~ISP2X_3A_RAWAWB;
 		rkisp2_param_clear_bits(params, ISP21_RAWAWB_BLK_CTRL, 0x1);
 		return;
 	}
@@ -1224,7 +1224,7 @@ static void rkisp2_params_awb_meas(struct rkisp2_params *params,
 
 	control |= ISP3X_RAWAWB_CTRL_EN;
 	rkisp2_write(params->rkisp2, ISP3X_RAWAWB_CTRL, control);
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+	params->meas_3a |= ISP2X_3A_RAWAWB;
 }
 
 static void rkisp2_params_debayer(struct rkisp2_params *params,
@@ -2499,7 +2499,7 @@ static void rkisp2_params_rawawb(struct rkisp2_params *params,
 		rkisp2_param_clear_bits(params, ISP3X_RAWAWB_CTRL,
 					ISP3X_MODULE_EN |
 					RKISP2_MEAS_CTRL_DONE);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+		params->meas_3a &= ~ISP2X_3A_RAWAWB;
 		params->meas_stats &= ~RKISP2_MEAS_RAWAWB;
 		return;
 	}
@@ -2740,7 +2740,7 @@ static void rkisp2_params_rawawb(struct rkisp2_params *params,
 	val |= ISP3X_RAWAWB_SEL(arg->rawawb_sel);
 	rkisp2_write(rkisp2, ISP3X_VI_ISP_PATH, val);
 
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAWB);
+	params->meas_3a |= ISP2X_3A_RAWAWB;
 	params->meas_stats |= RKISP2_MEAS_RAWAWB;
 }
 
@@ -2816,7 +2816,7 @@ static void rkisp2_params_ae_big(struct rkisp2_params *params,
 		rkisp2_param_clear_bits(params, ctrl,
 					ISP3X_RAWAE_BIG_EN |
 					RKISP2_RAWAE_BIG_CTRL_STATUS);
-		rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC, eng->irq);
+		params->meas_3a &= ~eng->irq;
 		params->meas_stats &= ~eng->meas;
 		return;
 	}
@@ -2892,7 +2892,7 @@ static void rkisp2_params_ae_big(struct rkisp2_params *params,
 	}
 	rkisp2_write(rkisp2, ISP3X_VI_ISP_PATH, val);
 
-	rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, eng->irq);
+	params->meas_3a |= eng->irq;
 	params->meas_stats |= eng->meas;
 }
 
@@ -2954,8 +2954,7 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 			rkisp2_param_clear_bits(params, big1,
 						ISP3X_RAWAE_BIG_EN |
 						RKISP2_RAWAE_BIG_CTRL_STATUS);
-			rkisp2_param_clear_bits(params, ISP_ISP3A_IMSC,
-						ISP2X_3A_RAWAE_BIG);
+			params->meas_3a &= ~ISP2X_3A_RAWAE_BIG;
 			params->meas_stats &= ~RKISP2_MEAS_RAWAE3;
 			params->afaemode = false;
 		}
@@ -3104,7 +3103,7 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 		val = rkisp2_read(rkisp2, big1);
 		val &= ~RKISP2_RAWAE_BIG_CTRL_STATUS;
 		rkisp2_write(rkisp2, big1, val | ISP3X_RAWAE_BIG_EN);
-		rkisp2_param_set_bits(params, ISP_ISP3A_IMSC, ISP2X_3A_RAWAE_BIG);
+		params->meas_3a |= ISP2X_3A_RAWAE_BIG;
 		params->meas_stats |= RKISP2_MEAS_RAWAE3;
 	}
 	params->meas_stats |= RKISP2_MEAS_RAWAF;
@@ -3860,6 +3859,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	params->quantization = mp_src_frm->quantization;
 	/* Phase 3 stats blocks appear again once a block enables them. */
 	params->meas_stats = 0;
+	params->meas_3a = 0;
 	params->afaemode = false;
 	/*
 	 * LDCH starts off in every stream: the mesh sizes belong to the sink

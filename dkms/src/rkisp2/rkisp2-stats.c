@@ -177,7 +177,6 @@ static int rkisp2_stats_vb2_start_streaming(struct vb2_queue *vq, unsigned int c
 {
 	struct rkisp2_stats *stats = vq->drv_priv;
 
-	stats->icr = 0;
 	stats->cur_buf = NULL;
 	stats->awb_window_offset = 0;
 
@@ -251,7 +250,6 @@ static void rkisp2_stats_get_rawae_lite(struct rkisp2_stats *stats,
 	/* TODO figure out what the other channels are for */
 	if (!(status & ISP2X_3A_RAWAE_CH0))
 		return;
-	stats->icr |= ISP2X_3A_RAWAE_CH0;
 
 	if (rkisp2_is_unite(rkisp2)) {
 		/*
@@ -361,14 +359,12 @@ static void rkisp2_stats_get_hist(struct rkisp2_stats *stats,
 
 	if (status & ISP2X_3A_RAWHIST_CH0) {
 		stats->rkisp2->debug.stats3a_hist_ch0_count++;
-		stats->icr |= ISP2X_3A_RAWHIST_CH0;
 		rkisp2_stats_hist_read(stats, ISP_RAWHIST_LITE_BASE, pbuf,
 				       RKISP2_STATS_BLOCK_HIST_LITE);
 	}
 
 	if (status & ISP2X_3A_RAWHIST_BIG) {
 		stats->rkisp2->debug.stats3a_hist_big_count++;
-		stats->icr |= ISP2X_3A_RAWHIST_BIG;
 		rkisp2_stats_hist_read(stats, ISP_RAWHIST_BIG1_BASE, pbuf,
 				       RKISP2_STATS_BLOCK_HIST_BIG0);
 		rkisp2_stats_hist_read(stats, ISP_RAWHIST_BIG2_BASE, pbuf,
@@ -481,7 +477,6 @@ static void rkisp2_stats_get_rawawb(struct rkisp2_stats *stats,
 
 	if (!(status & ISP2X_3A_RAWAWB))
 		return;
-	stats->icr |= ISP2X_3A_RAWAWB;
 
 	rkisp2->debug.stats3a_awb_count++;
 
@@ -633,7 +628,6 @@ static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
 
 		if (!(status & engines[e].irq))
 			continue;
-		stats->icr |= engines[e].irq;
 
 		done = RKISP2_STATS_MEAS_DONE;
 		for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
@@ -929,22 +923,38 @@ static void rkisp2_stats_send_measurement_3a(struct rkisp2_stats *stats, u32 sta
 
 	rkisp2_stats_get_dhaz(stats, cur_stat_buf);
 
-	rkisp2_write(stats->rkisp2, ISP_ISP3A_ICR, stats->icr);
-
 	rkisp2_stats_complete_buf(stats, cur_buf);
-	stats->icr = 0;
 }
 
+/*
+ * Frame end: read the 3A engines that finished, as vendor does
+ * (rkisp_stats_isr_v3x() samples ISP_3A_RIS at FRAME, isp_stats_v3x.c:1097).
+ * No 3A done bit is unmasked in ISP_ISP3A_IMSC, so the raw status is
+ * sampled and limited to the engines a params block enabled
+ * (params.meas_3a), which is what ISP_ISP3A_MIS used to give. The bits
+ * read are cleared on every core, with or without a free stats buffer, so
+ * nothing stays latched; a done bit that comes after the read stays set for
+ * the next frame end, as before.
+ */
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats)
 {
 	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	unsigned int core, last = rkisp2_num_cores(rkisp2) - 1;
+	u32 ris[2], status;
+
+	for (core = 0; core <= last; core++)
+		ris[core] = rkisp2_read_core(rkisp2, core, ISP_ISP3A_RIS);
 	/* In unite mode the right core finishes last: work from its status. */
-	u32 status = rkisp2_read_core(rkisp2, rkisp2_num_cores(rkisp2) - 1,
-				      ISP_ISP3A_MIS);
+	status = ris[last] & rkisp2->params.meas_3a;
 
 	spin_lock(&stats->lock);
 	rkisp2_stats_send_measurement_3a(stats, status);
 	spin_unlock(&stats->lock);
+
+	for (core = 0; core <= last; core++)
+		if (ris[core])
+			rkisp2_write_core(rkisp2, core, ISP_ISP3A_ICR,
+					  ris[core]);
 
 	return IRQ_HANDLED;
 }

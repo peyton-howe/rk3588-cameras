@@ -332,18 +332,16 @@ struct rkisp2_capture {
  * @lock:	  locks the buffer list 'stat'
  * @stat:	  queue of rkisp2_buffer
  * @vdev_fmt:	  v4l2_format of the metadata format
- * @icr:	  interrupts that the stats has handled for the current frame (for stats 3a)
  * @cur_buf:	  the current buffer to accumulate stats over multiple interrupts
- *
- * The icr field tracks which stats have been handled and whose interrupts will
- * be cleared at end-of-frame when the stats are being handled.
  *
  * The stats are handled at end-of-frame as opposed to on the stats3a
  * interrupts as there is one interrupt per stats block that has completed, and
  * as we don't yet support returning partial stats to userspace, it's not
  * really worth accumulating them separately. Thus we can simply accumulate
  * whichever stats blocks have completed by checking their respective done bits
- * (except ae_lite, whose bit is never set) at end-of-frame time.
+ * (except ae_lite, whose bit is never set) at end-of-frame time. As in vendor,
+ * the 3A done interrupts stay masked: the frame end samples ISP_ISP3A_RIS
+ * and clears what it read (rkisp2_stats_isr_eof()).
  *
  * A note on the per-block stats3a interrupts: There seem to be separate
  * interrupts in stats 3a for big modules and non-big modules. The conditions
@@ -360,7 +358,6 @@ struct rkisp2_stats {
 	struct list_head stat;
 	struct v4l2_format vdev_fmt;
 
-	u32 icr;
 	struct rkisp2_buffer *cur_buf;
 
 	unsigned int awb_window_offset;
@@ -504,6 +501,12 @@ struct rkisp2_ldch_exp {
  *				read by the stats ISR (which runs before the
  *				next frame's params are applied); cleared at
  *				stream start
+ * @meas_3a:			ISP_ISP3A_RIS done bits of the 3A engines a
+ *				params block enabled. The stats ISR samples
+ *				ISP_ISP3A_RIS at frame end and reads only these
+ *				engines. The bits are never unmasked in
+ *				ISP_ISP3A_IMSC (vendor does not, for Bayer
+ *				output); cleared at stream start
  * @afaemode:			the RAWAF block has AF-AE mode on: RAWAE_BIG1 is
  *				AF's AE window and RAWAE3 blocks are ignored
  *				(vendor afaemode_en); cleared at stream start
@@ -531,6 +534,7 @@ struct rkisp2_params {
 	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
 	unsigned int lut3d_idx;
 	u32 meas_stats;
+	u32 meas_3a;
 	bool afaemode;
 	/*
 	 * LDCH is enabled. LDCH_STS bit 0 itself is cleared again after every

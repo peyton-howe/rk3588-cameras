@@ -69,3 +69,24 @@ mesh DMA registers and CAC's for comparison, then the stream's mode, the
 number of forced and latched applications while LDCH was on or changing,
 the `MAP_ERR` count and first frame, and `LDCH_STS` sampled at the last
 eight frame ends while LDCH was on.
+
+## ISP interrupts
+
+The ISP has two interrupt lines: `isp_irq` (ISP and 3A status, level-high,
+SPI 131) and `mi_irq` (memory interface, SPI 133). A healthy stream takes
+about two `isp_irq` per frame (V_START, FRAME) and one or two `mi_irq`.
+
+**3A engines.** The 3A measurement engines (AE lite, big AE 1-3, hist lite
+and big, AWB, AF) signal "done" in `ISP_3A_RIS`. As in vendor for Bayer
+output, none of these bits is unmasked in `ISP_3A_IMSC`: the frame end
+samples `ISP_3A_RIS`, reads the engines a params block enabled
+(`params.meas_3a`) and clears the bits it read on every core, with or
+without a free stats buffer. Earlier builds unmasked the done bits, never
+read `ISP_3A_MIS` in the interrupt handler and cleared them only at the
+frame end with a free stats buffer. From each engine's done to the frame end
+the level line re-entered the handler, which returned `IRQ_NONE`: about
+106k interrupts/s at 60 fps (1,770 per frame), and an endless storm if the
+ISP stopped before its frame end. The handler now also reads `ISP_3A_MIS`;
+a pending bit there means a 3A interrupt was unmasked by mistake: it is
+cleared, the 3A mask is zeroed again, debugfs `stats3a_irq` counts it and
+the kernel log says "unexpected 3A interrupt".

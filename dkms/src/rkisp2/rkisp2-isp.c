@@ -861,15 +861,47 @@ static void rkisp2_isp_queue_event_sof(struct rkisp2_isp *isp)
 	v4l2_event_queue(isp->sd.devnode, &event);
 }
 
+/*
+ * The 3A engines' done interrupts share isp_irq with the ISP's own: vendor's
+ * isp_irq_hdl() reads ISP_ISP3A_MIS beside ISP_MIS (hw.c:296-301). Like
+ * vendor for Bayer output (rkisp.c:1968-1980), this driver unmasks none of
+ * them: the stats read ISP_ISP3A_RIS at frame end instead
+ * (rkisp2_stats_isr_eof()). A 3A bit found pending here was unmasked by
+ * mistake; it would hold the level-triggered line, and re-enter this
+ * handler, until something cleared it. Clear it and mask the 3A interrupts
+ * again, on both cores. The engines' results are lost for that frame only.
+ * Returns true if there was one.
+ */
+static bool rkisp2_isp_isr_3a(struct rkisp2_device *rkisp2)
+{
+	u32 mis = readl(rkisp2->base_addr + ISP_ISP3A_MIS);
+
+	if (rkisp2->unite_base)
+		mis |= readl(rkisp2->unite_base + ISP_ISP3A_MIS);
+	if (!mis)
+		return false;
+
+	rkisp2_write(rkisp2, ISP_ISP3A_IMSC, 0);
+	rkisp2_write(rkisp2, ISP_ISP3A_ICR, mis);
+	rkisp2->debug.stats3a_irq++;
+	dev_warn_ratelimited(rkisp2->dev,
+			     "unexpected 3A interrupt 0x%08x: cleared and masked\n",
+			     mis);
+	return true;
+}
+
 irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 {
 	struct device *dev = ctx;
 	struct rkisp2_device *rkisp2 = dev_get_drvdata(dev);
 	bool frame_complete = true;
 	u32 status, isp_err;
+	bool isr_3a;
 
 	if (!rkisp2->irqs_enabled)
 		return IRQ_NONE;
+
+	isr_3a = rkisp2_isp_isr_3a(rkisp2);
 
 	if (rkisp2->unite_base) {
 		u32 left = readl(rkisp2->base_addr + RKISP2_CIF_ISP_RIS);
@@ -885,11 +917,11 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		}
 		status = readl(rkisp2->unite_base + RKISP2_CIF_ISP_MIS);
 		if (!status)
-			return left ? IRQ_HANDLED : IRQ_NONE;
+			return left || isr_3a ? IRQ_HANDLED : IRQ_NONE;
 	} else {
 		status = rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS);
 		if (!status)
-			return IRQ_NONE;
+			return isr_3a ? IRQ_HANDLED : IRQ_NONE;
 	}
 
 	/*
