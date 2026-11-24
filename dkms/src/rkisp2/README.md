@@ -60,6 +60,7 @@ ldch_mode N"), and warns once per stream at the first frame end that sees
 | 6 | as mode 1 | `LDCH_STS` bit 31 (`FORCE_UPD`) written with bit 0 at every enable or new mesh (ISP39 reloads LDCH that way) |
 | 7 | every params buffer | no guard, bit 0 stays set (the phase4a2 module; never run with `ONCE=1`) |
 | 8 | every buffer except one that enables, reprograms or disables LDCH | no guard, bit 0 stays set |
+| 9 | every params buffer | mode 0's guard plus mode 5's big mode rule (is big mode alone the cause?) |
 
 Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
 `ISP_CTRL1`, `ISP_RIS`, `ISP_ERR`, `ISP_FLAGS_SHD`, `MI_CTRL`, `MI_STATUS`,
