@@ -127,3 +127,10 @@ returns `IRQ_NONE` until the next stream start. The stream is dead at that
 point; stop it. If the line kept firing anyway, the kernel would see only
 `IRQ_NONE` and disable it ("irq N: nobody cared"); the module then has to be
 reloaded or the board rebooted.
+
+**Stream-stop snapshot.** Every stream stop first logs the same two lines at
+KERN_INFO, prefixed `stream stop:`, before the sensor is stopped and before
+the ISP soft reset clears the registers. A stream that wedged without a
+storm is thus recorded too (`journalctl -k`; KERN_INFO does not reach a
+`quiet` console). A healthy stop shows `complete_frames` close to the
+frames captured and empty `ISP MIS`/`3A MIS`.

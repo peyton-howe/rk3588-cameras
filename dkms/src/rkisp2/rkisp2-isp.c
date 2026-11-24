@@ -233,6 +233,73 @@ static int rkisp2_config_cif(struct rkisp2_isp *isp,
 	return 0;
 }
 
+/*
+ * Record the state of a stream that may be wedged, before anything clears
+ * it: frame counters, ISP, 3A and MI interrupt status, BAY3D, and the raw
+ * read (rawrd) and stats queues. KERN_ERR for a storm (it passes a quiet
+ * console and reaches the serial log), KERN_INFO at stream stop. Left core
+ * only in dual-ISP mode.
+ */
+static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
+				  const char *why)
+{
+	static DEFINE_RATELIMIT_STATE(storm_rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const char *level = storm ? KERN_ERR : KERN_INFO;
+	size_t queued[RKISP2_RAWRD_MAX] = { }, free_stats;
+	bool streaming[RKISP2_RAWRD_MAX] = { };
+	bool curr[RKISP2_RAWRD_MAX] = { };
+	unsigned long flags;
+	unsigned int i;
+
+	if (storm && !__ratelimit(&storm_rs))
+		return;
+
+	for (i = 0; i < rkisp2->dmarx.num_chans && i < RKISP2_RAWRD_MAX; i++) {
+		struct rkisp2_dmarx_chan *chan = &rkisp2->dmarx.chan[i];
+
+		spin_lock_irqsave(&chan->buf_lock, flags);
+		queued[i] = list_count_nodes(&chan->buf_queue);
+		curr[i] = chan->curr_buf;
+		streaming[i] = chan->streaming;
+		spin_unlock_irqrestore(&chan->buf_lock, flags);
+	}
+	spin_lock_irqsave(&rkisp2->stats.lock, flags);
+	free_stats = list_count_nodes(&rkisp2->stats.stat);
+	spin_unlock_irqrestore(&rkisp2->stats.lock, flags);
+
+	dev_printk(level, rkisp2->dev,
+		   "%s: complete_frames %lu frame_sequence %u, ISP RIS 0x%08x MIS 0x%08x IMSC 0x%08x ERR 0x%08x CTRL 0x%08x CTRL1 0x%08x FLAGS_SHD 0x%08x, 3A RIS 0x%08x MIS 0x%08x IMSC 0x%08x\n",
+		   why, rkisp2->debug.complete_frames,
+		   rkisp2->isp.frame_sequence,
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_FLAGS_SHD),
+		   rkisp2_read(rkisp2, ISP_ISP3A_RIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_MIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_IMSC));
+	dev_printk(level, rkisp2->dev,
+		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu\n",
+		   why,
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_STATUS),
+		   rkisp2_read(rkisp2, ISP3X_MI_WR_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_MI_RD_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_MI_ST),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_RO_CNT),
+		   READ_ONCE(rkisp2->params.bay3d.state),
+		   streaming[0], curr[0], queued[0],
+		   streaming[1], curr[1], queued[1],
+		   streaming[2], curr[2], queued[2], free_stats);
+}
+
 static void rkisp2_isp_stop(struct rkisp2_isp *isp)
 {
 	struct rkisp2_device *rkisp2 = isp->rkisp2;
@@ -691,6 +758,12 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (!enable) {
+		/*
+		 * Record the stream as it ends, before the sensor stops and
+		 * the soft reset in rkisp2_isp_stop() clears the registers: a
+		 * stream that wedged without a storm is otherwise lost.
+		 */
+		rkisp2_isp_dump_state(rkisp2, false, "stream stop");
 		if (rkisp2->source)
 			v4l2_subdev_call(rkisp2->source, video, s_stream,
 					 false);
@@ -887,73 +960,6 @@ static bool rkisp2_irq_storm(struct rkisp2_irq_guard *g, u64 now)
 		g->count = 0;
 	}
 	return ++g->count > RKISP2_IRQ_STORM_MAX;
-}
-
-/*
- * Record the state of a stream that may be wedged, before anything clears
- * it: frame counters, ISP, 3A and MI interrupt status, BAY3D, and the raw
- * read (rawrd) and stats queues. KERN_ERR for a storm (it passes a quiet
- * console and reaches the serial log), KERN_INFO at stream stop. Left core
- * only in dual-ISP mode.
- */
-static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
-				  const char *why)
-{
-	static DEFINE_RATELIMIT_STATE(storm_rs, DEFAULT_RATELIMIT_INTERVAL,
-				      DEFAULT_RATELIMIT_BURST);
-	const char *level = storm ? KERN_ERR : KERN_INFO;
-	size_t queued[RKISP2_RAWRD_MAX] = { }, free_stats;
-	bool streaming[RKISP2_RAWRD_MAX] = { };
-	bool curr[RKISP2_RAWRD_MAX] = { };
-	unsigned long flags;
-	unsigned int i;
-
-	if (storm && !__ratelimit(&storm_rs))
-		return;
-
-	for (i = 0; i < rkisp2->dmarx.num_chans && i < RKISP2_RAWRD_MAX; i++) {
-		struct rkisp2_dmarx_chan *chan = &rkisp2->dmarx.chan[i];
-
-		spin_lock_irqsave(&chan->buf_lock, flags);
-		queued[i] = list_count_nodes(&chan->buf_queue);
-		curr[i] = chan->curr_buf;
-		streaming[i] = chan->streaming;
-		spin_unlock_irqrestore(&chan->buf_lock, flags);
-	}
-	spin_lock_irqsave(&rkisp2->stats.lock, flags);
-	free_stats = list_count_nodes(&rkisp2->stats.stat);
-	spin_unlock_irqrestore(&rkisp2->stats.lock, flags);
-
-	dev_printk(level, rkisp2->dev,
-		   "%s: complete_frames %lu frame_sequence %u, ISP RIS 0x%08x MIS 0x%08x IMSC 0x%08x ERR 0x%08x CTRL 0x%08x CTRL1 0x%08x FLAGS_SHD 0x%08x, 3A RIS 0x%08x MIS 0x%08x IMSC 0x%08x\n",
-		   why, rkisp2->debug.complete_frames,
-		   rkisp2->isp.frame_sequence,
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS),
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS),
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_IMSC),
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR),
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_CTRL),
-		   rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
-		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_FLAGS_SHD),
-		   rkisp2_read(rkisp2, ISP_ISP3A_RIS),
-		   rkisp2_read(rkisp2, ISP_ISP3A_MIS),
-		   rkisp2_read(rkisp2, ISP_ISP3A_IMSC));
-	dev_printk(level, rkisp2->dev,
-		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu\n",
-		   why,
-		   rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
-		   rkisp2_read(rkisp2, RKISP2_CIF_MI_MIS),
-		   rkisp2_read(rkisp2, RKISP2_CIF_MI_IMSC),
-		   rkisp2_read(rkisp2, RKISP2_CIF_MI_STATUS),
-		   rkisp2_read(rkisp2, ISP3X_MI_WR_CTRL2),
-		   rkisp2_read(rkisp2, ISP3X_MI_RD_CTRL2),
-		   rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL),
-		   rkisp2_read(rkisp2, ISP3X_BAY3D_MI_ST),
-		   rkisp2_read(rkisp2, ISP3X_BAY3D_RO_CNT),
-		   READ_ONCE(rkisp2->params.bay3d.state),
-		   streaming[0], curr[0], queued[0],
-		   streaming[1], curr[1], queued[1],
-		   streaming[2], curr[2], queued[2], free_stats);
 }
 
 /* Mask and clear every ISP interrupt source, on both cores. */
