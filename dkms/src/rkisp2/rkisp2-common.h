@@ -485,6 +485,12 @@ struct rkisp2_params {
 	unsigned int lut3d_idx;
 	u32 meas_stats;
 	bool afaemode;
+	/*
+	 * LDCH is enabled. LDCH_STS bit 0 itself is cleared again after every
+	 * forced shadow update (rkisp2_params_cfg_upd()), so this is the
+	 * driver's record of the enable.
+	 */
+	bool ldch_on;
 
 	u32 apply_seq;
 	struct rkisp2_params_mesh cac;

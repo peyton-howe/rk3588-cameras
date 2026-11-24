@@ -312,6 +312,8 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  */
 #define RKISP2_CAC_CTRL_FORCE_UPD	BIT(31)
 #define RKISP2_LDCH_STS_STATUS		(ISP3X_LDCH_MAP_ERR | ISP3X_LDCH_FORCE_UPD)
+/* Time LDCH gets to pre-read its mesh after a forced update (vendor: 50 us) */
+#define RKISP2_LDCH_PREREAD_US		50
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
@@ -1500,7 +1502,8 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 	 * whatever the consumers; its __isp_isr_other_en() still runs the CNR
 	 * fallback.
 	 */
-	if (rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) & ISP3X_MODULE_EN) {
+	if (params->ldch_on ||
+	    rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) & ISP3X_MODULE_EN) {
 		rkisp2_params_cnr_gain_fallback(params);
 		return;
 	}
@@ -3269,6 +3272,8 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 /*
  * LDCH. Vendor isp_ldch_config() points MI_LUT_LDCH_RD_* at the mesh and
  * isp_ldch_enable() sets or clears LDCH_STS bit 0 (a read-modify-write).
+ * The enable is recorded in params->ldch_on: rkisp2_params_cfg_upd() sets
+ * bit 0 for each forced shadow update and clears it again afterwards.
  * LDCH_STS bit 29 (map error) and bit 31 (force update) are hardware bits
  * and are never written back. Single ISP only (rejected at QBUF in dual-ISP
  * mode, see struct rkisp2_params_ldch).
@@ -3287,6 +3292,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts & ~ISP3X_LDCH_EN);
+		params->ldch_on = false;
 		return;
 	}
 
@@ -3318,6 +3324,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE,
 		     rkisp2_ldch_vsize(sink->height));
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
+	params->ldch_on = true;
 }
 
 /*
@@ -3438,6 +3445,42 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
 				      ISP3X_RAW3D_FST_FRAME);
 }
 
+/*
+ * Force the shadow update of a params application (ISP_CFG_UPD).
+ *
+ * LDCH pre-reads its mesh when it is enabled and the ISP gets a forced
+ * update, and again at frame end. Vendor forces an update for every frame
+ * only for several sensors sharing an ISP, and there, after ISP_CFG_UPD, it
+ * waits 50 us for the pre-read and clears LDCH_STS bits 0 and 31 so the
+ * frame end does not start a second read (rkisp_trigger_read_back(),
+ * rkisp.c:929-941; its single-sensor path never forces an update while
+ * streaming). This driver forces an update for every params buffer, so it
+ * does the same whenever LDCH is on: bit 0 is set again for the update and
+ * cleared once the pre-read had its time. A frame end without a params
+ * buffer then leaves LDCH off for that frame rather than letting it read
+ * twice. On the board, a second LDCH update without this stopped the ISP
+ * one frame after LDCH was enabled (phase4a2 ldch-on).
+ */
+static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 sts = 0;
+
+	if (params->ldch_on) {
+		sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
+		      ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN);
+		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
+	}
+
+	rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
+			      RKISP2_CIF_ISP_CTRL_ISP_CFG_UPD);
+
+	if (params->ldch_on) {
+		udelay(RKISP2_LDCH_PREREAD_US);
+		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts);
+	}
+}
+
 static void rkisp2_params_configure(struct rkisp2_params *params,
 				    struct rkisp2_params_buffer *buf,
 				    enum rkisp2_params_configure_priority prio)
@@ -3472,8 +3515,7 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 	}
 
 	/* update shadow register immediately */
-	rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
-			      RKISP2_CIF_ISP_CTRL_ISP_CFG_UPD);
+	rkisp2_params_cfg_upd(params);
 
 	if (prio == RKISP2_PARAMS_CONFIG_PRIO_NONE)
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
@@ -3533,6 +3575,15 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	/* Phase 3 stats blocks appear again once a block enables them. */
 	params->meas_stats = 0;
 	params->afaemode = false;
+	/*
+	 * LDCH starts off in every stream: the mesh sizes belong to the sink
+	 * of the stream that enabled it. A block queued for this stream
+	 * enables it again.
+	 */
+	params->ldch_on = false;
+	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
+		     rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
+		     ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN));
 
 	rkisp2_resizer_pre_configure(rkisp2, sink_frm, mp_src_frm, sp_src_frm);
 
