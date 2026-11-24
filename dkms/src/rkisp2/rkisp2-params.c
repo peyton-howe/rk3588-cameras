@@ -332,8 +332,16 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  */
 #define RKISP2_LDCH_F_LATCH_CHANGE	BIT(1)
 #define RKISP2_LDCH_F_LATCH_ON		BIT(2)
+/*
+ * TWO_STEP: an enable from off writes the mesh base and sizes with LDCH_STS
+ * bit 0 clear; the next params application sets bit 0, so the mesh is
+ * latched one frame before LDCH runs on it. Before setting bit 0, a set
+ * MAP_ERR (bit 29) is written back once (write-1-to-clear, unconfirmed:
+ * vendor never writes it; written only when it reads set).
+ */
+#define RKISP2_LDCH_F_TWO_STEP		BIT(3)
 /* The highest ldch_mode */
-#define RKISP2_LDCH_MODE_MAX		2
+#define RKISP2_LDCH_MODE_MAX		3
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
@@ -1522,7 +1530,7 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 	 * whatever the consumers; its __isp_isr_other_en() still runs the CNR
 	 * fallback.
 	 */
-	if (params->ldch_on ||
+	if (params->ldch_on || params->ldch_exp.arm ||
 	    rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) & ISP3X_MODULE_EN) {
 		rkisp2_params_cnr_gain_fallback(params);
 		return;
@@ -3191,6 +3199,9 @@ static u32 rkisp2_ldch_mode_flags(u32 mode)
 		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON;
 	case 2:		/* vendor stream start: force the enabling update only */
 		return RKISP2_LDCH_F_LATCH_ON;
+	case 3:		/* mode 1 with the mesh latched a frame before the enable */
+		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON |
+		       RKISP2_LDCH_F_TWO_STEP;
 	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
 	default:
 		return RKISP2_LDCH_F_GUARD;
@@ -3380,9 +3391,10 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts & ~ISP3X_LDCH_EN);
-		if (params->ldch_on)
+		if (params->ldch_on || params->ldch_exp.arm)
 			params->ldch_exp.seq = params->apply_seq;
 		params->ldch_on = false;
+		params->ldch_exp.arm = false;
 		return;
 	}
 
@@ -3413,9 +3425,17 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 		     rkisp2_ldch_hsize(sink->width));
 	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE,
 		     rkisp2_ldch_vsize(sink->height));
+	params->ldch_exp.seq = params->apply_seq;
+
+	if ((params->ldch_exp.flags & RKISP2_LDCH_F_TWO_STEP) &&
+	    !params->ldch_on) {
+		/* bit 0 in the next application: rkisp2_params_ldch_prepare() */
+		params->ldch_exp.arm = true;
+		return;
+	}
+
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
 	params->ldch_on = true;
-	params->ldch_exp.seq = params->apply_seq;
 }
 
 /*
@@ -3581,6 +3601,33 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 }
 
 /*
+ * Two-step LDCH enable (ldch_mode flag TWO_STEP): the previous application
+ * programmed the mesh with LDCH off; set the enable now, at the start of the
+ * next frame-end application, before its blocks. A set MAP_ERR is written
+ * back first (write-1-to-clear attempt), and only when it reads set.
+ */
+static void rkisp2_params_ldch_prepare(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_ldch_exp *x = &params->ldch_exp;
+	u32 sts;
+
+	if (!x->arm)
+		return;
+
+	x->arm = false;
+	sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS);
+	if (sts & ISP3X_LDCH_MAP_ERR)
+		rkisp2_write(rkisp2, ISP3X_LDCH_STS,
+			     (sts & ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN)) |
+			     ISP3X_LDCH_MAP_ERR);
+	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
+		     (sts & ~RKISP2_LDCH_STS_STATUS) | ISP3X_LDCH_EN);
+	params->ldch_on = true;
+	x->seq = params->apply_seq;
+}
+
+/*
  * Whether this params application leaves its writes to the frame-boundary
  * latch instead of forcing the shadow update (ldch_mode flags LATCH_*).
  * @was_on: LDCH was on before the application.
@@ -3612,6 +3659,8 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 	buf->vb.sequence = params->rkisp2->isp.frame_sequence + 1;
 	cfg = buf->cfg;
 	params->apply_seq++;
+	if (prio == RKISP2_PARAMS_CONFIG_PRIO_NONE)
+		rkisp2_params_ldch_prepare(params);
 
 	max_offset = cfg->data_size;
 
