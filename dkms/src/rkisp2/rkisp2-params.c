@@ -3130,6 +3130,15 @@ static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
  */
 static bool ldch_experimental;
 module_param(ldch_experimental, bool, 0444);
+/*
+ * Bayer 3DNR keeps an IIR, a current and a downscaled frame per core
+ * (rkisp2_bay3d_sizes()): 5.7 MiB at 1536x864, 12.9 MiB at 2304x1296,
+ * 51.6 MiB at 4608x2592. An enable that needs more than this is rejected.
+ */
+static unsigned int bay3d_max_mib = 16;
+module_param(bay3d_max_mib, uint, 0444);
+MODULE_PARM_DESC(bay3d_max_mib,
+		 "Largest Bayer 3DNR allocation in MiB (default 16: up to 2304x1296)");
 MODULE_PARM_DESC(ldch_experimental,
 		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
 
@@ -3361,10 +3370,12 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
  * the enable and the 3DNR bit of ISP3X_GAIN_CTRL. One CTRL write with the
  * end state here; the bases are per core (rkisp2_write_core()).
  *
- * An enable without buffers (rkisp2_params_bay3d_start() found no enabled
- * block before the stream started) is ignored: buf_prepare already rejects
- * it once the stream runs, so only a buffer queued during stream start gets
- * here.
+ * An enable without buffers is ignored: buf_prepare arms 3DNR (allocates
+ * the buffers) before it accepts an enabled block in a running stream, so
+ * only a block that could not be armed (queued while the stream started,
+ * or over the memory cap at stream start) gets here unarmed. The ARMED
+ * load is an acquire that pairs with rkisp2_params_bay3d_arm(), so the
+ * buffer addresses read below are the ones it published.
  */
 static void rkisp2_params_bay3d(struct rkisp2_params *params,
 				union rkisp2_params_block block)
@@ -3392,7 +3403,8 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
 	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return;
 
-	if (READ_ONCE(b3d->state) != RKISP2_BAY3D_ARMED) {
+	/* pairs with smp_store_release() in rkisp2_params_bay3d_arm() */
+	if (smp_load_acquire(&b3d->state) != RKISP2_BAY3D_ARMED) {
 		dev_warn_ratelimited(rkisp2->dev,
 				     "BAY3D enabled without 3DNR buffers, ignored\n");
 		return;
@@ -3735,11 +3747,82 @@ static bool rkisp2_params_has_bay3d(const struct v4l2_isp_params_buffer *cfg)
 }
 
 /*
+ * Arm 3DNR for the running stream's sink: allocate every buffer of every
+ * core (or none) and publish ARMED with a release store, so the interrupt
+ * path that sees ARMED also sees the buffer addresses. Process context,
+ * b3d->lock held. Refused (-EINVAL) above the bay3d_max_mib memory cap,
+ * -ENOMEM if an allocation fails; the state is then unchanged.
+ */
+static int rkisp2_params_bay3d_arm(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	u32 iir, ds;
+	u64 total;
+	int ret;
+
+	rkisp2_bay3d_sizes(rkisp2, b3d->width, b3d->height, &iir, &ds);
+	total = (2ULL * iir + ds) * rkisp2_num_cores(rkisp2);
+	if (total > (u64)bay3d_max_mib << 20) {
+		dev_warn_ratelimited(rkisp2->dev,
+				     "Bayer 3DNR for %ux%u needs %llu bytes, over bay3d_max_mib=%u: rejected\n",
+				     b3d->width, b3d->height, total, bay3d_max_mib);
+		return -EINVAL;
+	}
+
+	ret = rkisp2_params_bay3d_alloc(params, b3d->width, b3d->height);
+	if (ret) {
+		dev_err_ratelimited(rkisp2->dev,
+				    "no Bayer 3DNR buffers for %ux%u\n",
+				    b3d->width, b3d->height);
+		return ret;
+	}
+
+	dev_info(rkisp2->dev, "Bayer 3DNR armed: %u + %u + %u bytes x %u core(s)\n",
+		 b3d->iir_size, b3d->iir_size, b3d->ds_size,
+		 rkisp2_num_cores(rkisp2));
+	/* the buffers above are visible before ARMED (rkisp2_params_bay3d()) */
+	smp_store_release(&b3d->state, RKISP2_BAY3D_ARMED);
+	return 0;
+}
+
+/*
+ * buf_prepare of a params buffer with an enabled BAY3D block. Before a
+ * stream (IDLE) the block is accepted and the stream start arms 3DNR; in a
+ * running Bayer stream without buffers (DORMANT) it is armed now; with a
+ * non-Bayer input (OFF) the block is rejected.
+ */
+static int rkisp2_params_bay3d_request(struct rkisp2_params *params)
+{
+	struct rkisp2_bay3d *b3d = &params->bay3d;
+	int ret = 0;
+
+	mutex_lock(&b3d->lock);
+	switch (b3d->state) {
+	case RKISP2_BAY3D_DORMANT:
+		ret = rkisp2_params_bay3d_arm(params);
+		break;
+	case RKISP2_BAY3D_OFF:
+		dev_dbg(params->rkisp2->dev,
+			"BAY3D enable in a stream without Bayer input\n");
+		ret = -EINVAL;
+		break;
+	default:
+		break;
+	}
+	mutex_unlock(&b3d->lock);
+	return ret;
+}
+
+static void __rkisp2_params_bay3d_stop(struct rkisp2_params *params);
+
+/*
  * Stream start, before rkisp2_params_pre_configure(), with the ISP stopped
- * and its interrupt quiet. 3DNR stays dormant unless a params buffer already
- * queued enables BAY3D; then its buffers are allocated for this sink, and
- * failing to allocate them fails the stream start. The module is turned off
- * in either case, so a first enable always programs this stream's buffers
+ * and its interrupt quiet. A non-Bayer input gets no 3DNR (OFF). Otherwise
+ * 3DNR is armed now if a params buffer already queued enables BAY3D, and
+ * failing to allocate then fails the stream start; else it stays DORMANT
+ * until buf_prepare sees the first enabled block. The module is turned off
+ * in every case, so a first enable always programs this stream's buffers
  * (an enable left over from an earlier stream would point at freed memory).
  */
 int rkisp2_params_bay3d_start(struct rkisp2_params *params,
@@ -3750,56 +3833,65 @@ int rkisp2_params_bay3d_start(struct rkisp2_params *params,
 	struct rkisp2_bay3d *b3d = &params->bay3d;
 	struct rkisp2_params_buffer *buf;
 	bool wanted = false;
-	int ret;
+	int ret = 0;
 
+	mutex_lock(&b3d->lock);
 	if (WARN_ON(b3d->state == RKISP2_BAY3D_ARMED))
-		rkisp2_params_bay3d_stop(params);
+		__rkisp2_params_bay3d_stop(params);
 
 	rkisp2_write(rkisp2, ISP3X_BAY3D_CTRL,
 		     rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL) &
 		     RKISP2_BAY3D_CTRL_FIELDS & ~ISP3X_MODULE_EN);
 	rkisp2_param_clear_bits(params, ISP3X_GAIN_CTRL, RKISP2_GAIN_BAY3D);
 
-	if (bayer) {
-		spin_lock_irq(&params->buf_lock);
-		list_for_each_entry(buf, &params->params, queue) {
-			if (rkisp2_params_has_bay3d(buf->cfg)) {
-				wanted = true;
-				break;
-			}
+	b3d->width = sink_frm->width;
+	b3d->height = sink_frm->height;
+	if (!bayer) {
+		WRITE_ONCE(b3d->state, RKISP2_BAY3D_OFF);
+		goto out;
+	}
+
+	spin_lock_irq(&params->buf_lock);
+	list_for_each_entry(buf, &params->params, queue) {
+		if (rkisp2_params_has_bay3d(buf->cfg)) {
+			wanted = true;
+			break;
 		}
-		spin_unlock_irq(&params->buf_lock);
 	}
+	spin_unlock_irq(&params->buf_lock);
 
-	if (!wanted) {
-		WRITE_ONCE(b3d->state, RKISP2_BAY3D_DORMANT);
-		return 0;
+	WRITE_ONCE(b3d->state, RKISP2_BAY3D_DORMANT);
+	if (wanted) {
+		ret = rkisp2_params_bay3d_arm(params);
+		if (ret == -ENOMEM) {
+			dev_err(rkisp2->dev, "stream not started\n");
+			WRITE_ONCE(b3d->state, RKISP2_BAY3D_IDLE);
+		} else {
+			/* over the cap: the queued block is ignored, not fatal */
+			ret = 0;
+		}
 	}
-
-	ret = rkisp2_params_bay3d_alloc(params, sink_frm->width,
-					sink_frm->height);
-	if (ret) {
-		dev_err(rkisp2->dev,
-			"no Bayer 3DNR buffers for %ux%u, stream not started\n",
-			sink_frm->width, sink_frm->height);
-		WRITE_ONCE(b3d->state, RKISP2_BAY3D_IDLE);
-		return ret;
-	}
-
-	dev_info(rkisp2->dev, "Bayer 3DNR armed: %u + %u + %u bytes x %u core(s)\n",
-		 b3d->iir_size, b3d->iir_size, b3d->ds_size,
-		 rkisp2_num_cores(rkisp2));
-	WRITE_ONCE(b3d->state, RKISP2_BAY3D_ARMED);
-	return 0;
+out:
+	mutex_unlock(&b3d->lock);
+	return ret;
 }
 
 /*
  * Stream stop (and the stream start error paths), after rkisp2_isp_stop():
  * the ISP is disabled and soft reset and its interrupt was synchronized, so
  * nothing programs BAY3D any more. Turn the module and its MI channels off,
- * give the MI a settle time, then free the memory.
+ * give the MI a settle time, then free the memory. A userspace disable
+ * keeps the buffers until here: the frame the hardware is finishing may
+ * still write them, and a later enable reuses them.
  */
 void rkisp2_params_bay3d_stop(struct rkisp2_params *params)
+{
+	mutex_lock(&params->bay3d.lock);
+	__rkisp2_params_bay3d_stop(params);
+	mutex_unlock(&params->bay3d.lock);
+}
+
+static void __rkisp2_params_bay3d_stop(struct rkisp2_params *params)
 {
 	struct rkisp2_device *rkisp2 = params->rkisp2;
 	struct rkisp2_bay3d *b3d = &params->bay3d;
@@ -4011,12 +4103,15 @@ static int rkisp2_params_vb2_buf_prepare(struct vb2_buffer *vb)
 	if (ret)
 		return ret;
 
-	/* 3DNR runs only in a stream that started with its buffers. */
-	if (READ_ONCE(params->bay3d.state) == RKISP2_BAY3D_DORMANT &&
-	    rkisp2_params_has_bay3d(params_buf->cfg)) {
-		dev_dbg(params->rkisp2->dev,
-			"BAY3D enable in a stream started without 3DNR\n");
-		return -EINVAL;
+	/*
+	 * An enabled BAY3D block in a running Bayer stream arms 3DNR here, in
+	 * process context, before the buffer can reach the interrupt path; a
+	 * failure rejects this QBUF and leaves 3DNR unarmed.
+	 */
+	if (rkisp2_params_has_bay3d(params_buf->cfg)) {
+		ret = rkisp2_params_bay3d_request(params);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -4170,6 +4265,7 @@ int rkisp2_params_register(struct rkisp2_device *rkisp2)
 	mutex_init(&node->vlock);
 	INIT_LIST_HEAD(&params->params);
 	spin_lock_init(&params->buf_lock);
+	mutex_init(&params->bay3d.lock);
 
 	strscpy(vdev->name, RKISP2_PARAMS_DEV_NAME, sizeof(vdev->name));
 

@@ -2447,13 +2447,17 @@ struct rkisp2_params_ldch {
  * reads the previous frame and writes the new one in place, so the driver
  * swaps nothing at frame end (vendor isp_bay3d_enable() does the same).
  *
- * Dormant unless asked for: the buffers are allocated at stream start only
- * when a params buffer queued before the stream starts holds an enabled
- * BAY3D block; then that stream start fails with -ENOMEM if they cannot be
- * allocated. They are freed when the stream stops. While a stream runs
- * without them, QBUF fails (-EINVAL) for an enabled BAY3D block; one that
- * slipped in while the stream started is ignored with a warning and the
- * module stays off. A disable is always accepted.
+ * Dormant unless asked for: the buffers are allocated for the stream's ISP
+ * sink by the first enabled BAY3D block, either at stream start (a params
+ * buffer queued before it; the start fails with -ENOMEM if they cannot be
+ * allocated) or at the QBUF of that block in a running stream (the QBUF
+ * fails with -ENOMEM and nothing is armed). A sink whose buffers exceed
+ * the bay3d_max_mib module parameter (default 16 MiB, i.e. up to
+ * 2304x1296 on one core) is refused (-EINVAL at QBUF), as is an enabled
+ * block in a stream with a non-Bayer input. The buffers stay until the
+ * stream stops, also across a disable, so a later enable reuses them. A
+ * block that slipped in while the stream started unarmed is ignored with
+ * a warning. A disable is always accepted.
  *
  * Enabling from the disabled state programs the buffer bases and sizes per
  * core, sets ISP3X_RAW3D_FST_FRAME so the first frame does not read the

@@ -189,8 +189,9 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 					       RKISP2_ISP_PAD_SOURCE_VIDEO_SELF);
 
 	/*
-	 * Bayer 3DNR buffers, only if a queued params buffer enables BAY3D.
-	 * The ISP has not started: no frame interrupt can apply params yet.
+	 * Bayer 3DNR: arm now if a queued params buffer enables BAY3D, else
+	 * buf_prepare arms it at the first enabled block. The ISP has not
+	 * started: no frame interrupt can apply params yet.
 	 */
 	ret = rkisp2_params_bay3d_start(&rkisp2->params, sink_frm,
 					sink_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER);

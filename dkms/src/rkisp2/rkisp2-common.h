@@ -398,14 +398,16 @@ struct rkisp2_params_mesh {
 };
 
 /*
- * Bayer 3DNR state. IDLE: no stream. DORMANT: a stream runs without 3DNR
- * buffers and an enabled BAY3D block is rejected. ARMED: a stream runs with
- * them (allocated at stream start because a params buffer queued before it
- * enabled BAY3D, freed at stream stop). Written in process context with the
- * ISP stopped, read by the params interrupt path and buf_prepare.
+ * Bayer 3DNR state, changed only under rkisp2_bay3d.lock in process context.
+ * IDLE: no stream. OFF: a stream with a non-Bayer input, no 3DNR.
+ * DORMANT: a Bayer stream without buffers; the first enabled BAY3D block at
+ * QBUF allocates them (buf_prepare) and arms. ARMED: the buffers exist for
+ * this stream's sink; freed at stream stop. The interrupt path reads it with
+ * smp_load_acquire() and uses the buffers only when ARMED.
  */
 enum rkisp2_bay3d_state {
 	RKISP2_BAY3D_IDLE,
+	RKISP2_BAY3D_OFF,
 	RKISP2_BAY3D_DORMANT,
 	RKISP2_BAY3D_ARMED,
 };
@@ -418,6 +420,9 @@ enum rkisp2_bay3d_state {
  * @ds:		downscaled buffer (read and write base)
  * @iir_size:	bytes of each @iir and @cur buffer (MI_BAY3D_*_WR_SIZE)
  * @ds_size:	bytes of each @ds buffer
+ * @width:	the ISP sink width of the running stream
+ * @height:	the ISP sink height of the running stream
+ * @lock:	serializes arming (buf_prepare) against stream start and stop
  * @state:	enum rkisp2_bay3d_state
  */
 struct rkisp2_bay3d {
@@ -426,6 +431,9 @@ struct rkisp2_bay3d {
 	struct rkisp2_dummy_buffer ds[2];
 	u32 iir_size;
 	u32 ds_size;
+	u32 width;
+	u32 height;
+	struct mutex lock; /* arming vs stream start/stop (process context) */
 	enum rkisp2_bay3d_state state;
 };
 
