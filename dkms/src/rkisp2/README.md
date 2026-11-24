@@ -70,6 +70,28 @@ number of forced and latched applications while LDCH was on or changing,
 the `MAP_ERR` count and first frame, and `LDCH_STS` sampled at the last
 eight frame ends while LDCH was on.
 
+## Bayer 3DNR size cap (`bay3d_max_mib`)
+
+Bayer 3DNR allocates an IIR, a current and a downscaled frame per ISP core
+at the first enabled 3DNR block of a stream. The read-only module parameter
+`bay3d_max_mib` caps that allocation; the default, 6 MiB, admits the
+largest sink proven on the board, 1536x864 (5.7 MiB). 2304x1296 needs
+12.9 MiB: with 3DNR on it stopped the stream at frame 4-5, at 60 fps as at
+200, followed by an interrupt storm that needed a power cycle (no other
+change in the BAY3D programming between the two sizes has been found).
+Over the cap an enabled 3DNR block is rejected at QBUF (`-EINVAL`), or
+ignored when it was queued before stream start, with one ratelimited
+warning:
+
+    Bayer 3DNR for 2304x1296 needs 13530240 bytes, over the bay3d_max_mib=6 MiB cap: rejected (...)
+
+For a guarded board test only:
+
+    echo "options rockchip_isp2 bay3d_max_mib=16" | sudo tee /etc/modprobe.d/rkisp2-bay3d.conf
+    # if rockchip-isp2 is in the initramfs: sudo update-initramfs -u
+    sudo reboot
+    cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 16
+
 ## ISP interrupts
 
 The ISP has two interrupt lines: `isp_irq` (ISP and 3A status, level-high,

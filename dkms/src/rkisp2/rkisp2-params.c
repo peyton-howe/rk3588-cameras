@@ -3181,11 +3181,14 @@ module_param(ldch_experimental, bool, 0444);
  * Bayer 3DNR keeps an IIR, a current and a downscaled frame per core
  * (rkisp2_bay3d_sizes()): 5.7 MiB at 1536x864, 12.9 MiB at 2304x1296,
  * 51.6 MiB at 4608x2592. An enable that needs more than this is rejected.
+ * The default admits the largest size proven on the board, 1536x864: at
+ * 2304x1296 the stream stopped within five frames, at 60 fps as at 200,
+ * and took the board with it (README.md). Raise it only for a test.
  */
-static unsigned int bay3d_max_mib = 16;
+static unsigned int bay3d_max_mib = 6;
 module_param(bay3d_max_mib, uint, 0444);
 MODULE_PARM_DESC(bay3d_max_mib,
-		 "Largest Bayer 3DNR allocation in MiB (default 16: up to 2304x1296)");
+		 "Largest Bayer 3DNR allocation in MiB (default 6: up to 1536x864; 2304x1296 needs 13 and stalled the ISP)");
 MODULE_PARM_DESC(ldch_experimental,
 		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
 
@@ -4016,7 +4019,7 @@ static int rkisp2_params_bay3d_arm(struct rkisp2_params *params)
 	total = (2ULL * iir + ds) * rkisp2_num_cores(rkisp2);
 	if (total > (u64)bay3d_max_mib << 20) {
 		dev_warn_ratelimited(rkisp2->dev,
-				     "Bayer 3DNR for %ux%u needs %llu bytes, over bay3d_max_mib=%u: rejected\n",
+				     "Bayer 3DNR for %ux%u needs %llu bytes, over the bay3d_max_mib=%u MiB cap: rejected (raise it with the module option bay3d_max_mib, e.g. in /etc/modprobe.d, and reboot)\n",
 				     b3d->width, b3d->height, total, bay3d_max_mib);
 		return -EINVAL;
 	}
