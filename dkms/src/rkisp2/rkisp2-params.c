@@ -352,8 +352,17 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 #define RKISP2_BIGMODE_WIDTH		2688
 #define RKISP2_BIGMODE_SIZE		(2688 * 1536)
 #define RKISP2_BIGMODE_BITS		(ISP3X_BIGMODE_FORCE_EN | ISP3X_BIGMODE_MANUAL)
+/*
+ * FORCE_UPD: write LDCH_STS bit 31 (ISP3X_LDCH_FORCE_UPD) together with
+ * bit 0 whenever a mesh is programmed or LDCH is enabled. ISP39 sets it to
+ * make LDCH take a new mesh without an ISP shadow update
+ * (stream_self_update(), ldc_enable_mi(), capture_v39.c:414, 800); ISP30
+ * vendor code never sets it but clears it after its forced update
+ * (rkisp.c:937).
+ */
+#define RKISP2_LDCH_F_FORCE_UPD		BIT(5)
 /* The highest ldch_mode */
-#define RKISP2_LDCH_MODE_MAX		5
+#define RKISP2_LDCH_MODE_MAX		6
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
@@ -3218,6 +3227,9 @@ static u32 rkisp2_ldch_mode_flags(u32 mode)
 		return RKISP2_LDCH_F_LATCH_ON | RKISP2_LDCH_F_TWO_STEP;
 	case 5:		/* mode 2 without big mode at vendor's small sizes */
 		return RKISP2_LDCH_F_LATCH_ON | RKISP2_LDCH_F_SMALL;
+	case 6:		/* mode 1, LDCH reloads by its own force update bit */
+		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON |
+		       RKISP2_LDCH_F_FORCE_UPD;
 	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
 	default:
 		return RKISP2_LDCH_F_GUARD;
@@ -3384,6 +3396,13 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	}
 }
 
+/* LDCH_STS bit 31 to write with an enable or a new mesh (ldch_mode) */
+static u32 rkisp2_params_ldch_force(const struct rkisp2_params *params)
+{
+	return params->ldch_exp.flags & RKISP2_LDCH_F_FORCE_UPD ?
+	       ISP3X_LDCH_FORCE_UPD : 0;
+}
+
 /*
  * LDCH. Vendor isp_ldch_config() points MI_LUT_LDCH_RD_* at the mesh and
  * isp_ldch_enable() sets or clears LDCH_STS bit 0 (a read-modify-write).
@@ -3450,7 +3469,8 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 		return;
 	}
 
-	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
+	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
+		     sts | ISP3X_LDCH_EN | rkisp2_params_ldch_force(params));
 	params->ldch_on = true;
 }
 
@@ -3638,7 +3658,8 @@ static void rkisp2_params_ldch_prepare(struct rkisp2_params *params)
 			     (sts & ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN)) |
 			     ISP3X_LDCH_MAP_ERR);
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
-		     (sts & ~RKISP2_LDCH_STS_STATUS) | ISP3X_LDCH_EN);
+		     (sts & ~RKISP2_LDCH_STS_STATUS) | ISP3X_LDCH_EN |
+		     rkisp2_params_ldch_force(params));
 	params->ldch_on = true;
 	x->seq = params->apply_seq;
 }
