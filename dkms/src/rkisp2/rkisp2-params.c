@@ -316,6 +316,15 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 /* Time LDCH gets to pre-read its mesh after a forced update (vendor: 50 us) */
 #define RKISP2_LDCH_PREREAD_US		50
 
+/*
+ * LDCH experiment flags (module parameter ldch_mode, rkisp2_ldch_mode_flags()).
+ * GUARD: around every forced shadow update while LDCH is on, set LDCH_STS
+ * bit 0, wait RKISP2_LDCH_PREREAD_US, clear it (8ae1c5e, vendor rkisp.c:929-941).
+ */
+#define RKISP2_LDCH_F_GUARD		BIT(0)
+/* The highest ldch_mode */
+#define RKISP2_LDCH_MODE_MAX		0
+
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
 				 RKISP2_GAIN_BAY3D)
@@ -3143,6 +3152,38 @@ MODULE_PARM_DESC(ldch_experimental,
 		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
 
 /*
+ * Board experiments on the LDCH stall: how an LDCH block is programmed and
+ * latched (rkisp2_ldch_mode_flags(), README.md). Writable at runtime, read
+ * once per stream at stream start; only with ldch_experimental=1 and a
+ * single ISP (dual-ISP mode always uses mode 0, and LDCH is refused there).
+ */
+static unsigned int ldch_mode;
+
+static int rkisp2_ldch_mode_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, RKISP2_LDCH_MODE_MAX);
+}
+
+static const struct kernel_param_ops rkisp2_ldch_mode_ops = {
+	.set = rkisp2_ldch_mode_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(ldch_mode, &rkisp2_ldch_mode_ops, &ldch_mode, 0644);
+MODULE_PARM_DESC(ldch_mode,
+		 "LDCH experiment mode, read at stream start, needs ldch_experimental=1 (default 0, see README)");
+
+/* The RKISP2_LDCH_F_* flags of one ldch_mode. */
+static u32 rkisp2_ldch_mode_flags(u32 mode)
+{
+	switch (mode) {
+	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
+	default:
+		return RKISP2_LDCH_F_GUARD;
+	}
+}
+
+/*
  * QBUF check of one block: an enabled CAC or LDCH block must carry exactly
  * the mesh the ISP sink size gives, and the driver must have its buffers.
  * Called from buf_prepare, before anything reaches the hardware.
@@ -3325,6 +3366,8 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts & ~ISP3X_LDCH_EN);
+		if (params->ldch_on)
+			params->ldch_exp.seq = params->apply_seq;
 		params->ldch_on = false;
 		return;
 	}
@@ -3358,6 +3401,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 		     rkisp2_ldch_vsize(sink->height));
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
 	params->ldch_on = true;
+	params->ldch_exp.seq = params->apply_seq;
 }
 
 /*
@@ -3500,9 +3544,14 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
 static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 {
 	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_ldch_exp *x = &params->ldch_exp;
+	bool guard = params->ldch_on && (x->flags & RKISP2_LDCH_F_GUARD);
 	u32 sts = 0;
 
-	if (params->ldch_on) {
+	if (params->ldch_on || x->seq == params->apply_seq)
+		x->forced++;
+
+	if (guard) {
 		sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
 		      ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN);
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts | ISP3X_LDCH_EN);
@@ -3511,7 +3560,7 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 	rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
 			      RKISP2_CIF_ISP_CTRL_ISP_CFG_UPD);
 
-	if (params->ldch_on) {
+	if (guard) {
 		udelay(RKISP2_LDCH_PREREAD_US);
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts);
 	}
@@ -3567,10 +3616,43 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 	 ISP3X_DHAZ_FST_FRAME | ISP3X_CNR_FST_FRAME | \
 	 ISP3X_RAW3D_FST_FRAME)
 
+/*
+ * LDCH experiments: sample LDCH_STS at every frame end while LDCH is on or
+ * armed, before the next params buffer is applied, and report the first
+ * MAP_ERR (bit 29) of the stream. On the board the stall came without any
+ * kernel message; this shows whether MAP_ERR was already set at the end of
+ * the last frame that completed. Debugfs regs/ldch prints the samples.
+ */
+static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
+{
+	struct rkisp2_ldch_exp *x = &params->ldch_exp;
+	u32 frame, sts;
+
+	if (!params->ldch_on && !x->arm)
+		return;
+
+	frame = params->rkisp2->isp.frame_sequence;
+	sts = rkisp2_read(params->rkisp2, ISP3X_LDCH_STS);
+	x->trace[x->trace_n % RKISP2_LDCH_TRACE_LEN].frame = frame;
+	x->trace[x->trace_n % RKISP2_LDCH_TRACE_LEN].sts = sts;
+	x->trace_n++;
+
+	if (!(sts & ISP3X_LDCH_MAP_ERR))
+		return;
+	if (!x->map_err++) {
+		x->map_err_frame = frame;
+		dev_warn(params->rkisp2->dev,
+			 "LDCH MAP_ERR at the end of frame %u (LDCH_STS 0x%08x, ldch_mode %u)\n",
+			 frame, sts, x->mode);
+	}
+}
+
 void rkisp2_params_isr(struct rkisp2_params *params)
 {
 	struct rkisp2_params_buffer *buf;
 	u32 fst;
+
+	rkisp2_params_ldch_isr(params);
 
 	fst = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL1) &
 	      RKISP2_PARAMS_FST_FRAME_BITS;
@@ -3588,6 +3670,29 @@ void rkisp2_params_isr(struct rkisp2_params *params)
 		return;
 
 	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_NONE);
+}
+
+/*
+ * Stream start: latch ldch_mode for this stream. Only with
+ * ldch_experimental=1 on a single ISP; otherwise LDCH is refused at QBUF
+ * (or in dual-ISP mode) and mode 0 changes nothing.
+ */
+static void rkisp2_params_ldch_start(struct rkisp2_params *params,
+				     const struct v4l2_mbus_framefmt *sink)
+{
+	struct rkisp2_ldch_exp *x = &params->ldch_exp;
+	u32 mode = 0;
+
+	if (ldch_experimental && !rkisp2_is_unite(params->rkisp2))
+		mode = min_t(u32, READ_ONCE(ldch_mode), RKISP2_LDCH_MODE_MAX);
+
+	memset(x, 0, sizeof(*x));
+	x->mode = mode;
+	x->flags = rkisp2_ldch_mode_flags(mode);
+	if (ldch_experimental)
+		dev_info(params->rkisp2->dev,
+			 "LDCH experimental: ldch_mode %u (flags 0x%x) for %ux%u\n",
+			 mode, x->flags, sink->width, sink->height);
 }
 
 void rkisp2_params_pre_configure(struct rkisp2_params *params,
@@ -3620,6 +3725,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
 		     rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
 		     ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN));
+	rkisp2_params_ldch_start(params, sink_frm);
 
 	rkisp2_resizer_pre_configure(rkisp2, sink_frm, mp_src_frm, sp_src_frm);
 

@@ -33,3 +33,30 @@ always accepted. For board tests only, load the module with
     # if rockchip-isp2 is in the initramfs: sudo update-initramfs -u
     sudo reboot
     cat /sys/module/rockchip_isp2/parameters/ldch_experimental   # Y
+
+## LDCH experiment modes (`ldch_mode`)
+
+With `ldch_experimental=1`, the writable parameter `ldch_mode` (0644,
+default 0) selects how an LDCH block is programmed and latched, so one boot
+can test several hypotheses about the stall. It is read once per stream, at
+stream start; a write while streaming applies to the next stream. Dual-ISP
+mode always uses mode 0 (LDCH is refused there anyway). Writes above the
+highest mode are refused with `-EINVAL`.
+
+    echo N | sudo tee /sys/module/rockchip_isp2/parameters/ldch_mode
+
+The kernel log names the mode at every stream start ("LDCH experimental:
+ldch_mode N"), and warns once per stream at the first frame end that sees
+`LDCH_STS` `MAP_ERR` ("LDCH MAP_ERR at the end of frame N").
+
+| Mode | Forced `ISP_CFG_UPD` | Other |
+|---|---|---|
+| 0 | every params buffer | pre-read guard: `LDCH_STS` bit 0 set for the update, 50 us, cleared (8ae1c5e) |
+
+Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
+`ISP_CTRL1`, `ISP_RIS`, `ISP_ERR`, `ISP_FLAGS_SHD`, `MI_CTRL`, `MI_STATUS`,
+`MI_RIS`, `MI_WR_CTRL2`, `MI_RD_CTRL2`, `GAIN_CTRL`, `LDCH_STS`, the LDCH
+mesh DMA registers and CAC's for comparison, then the stream's mode, the
+number of forced and latched applications while LDCH was on or changing,
+the `MAP_ERR` count and first frame, and `LDCH_STS` sampled at the last
+eight frame ends while LDCH was on.

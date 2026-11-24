@@ -407,6 +407,71 @@ static int rkisp2_debug_dump_mi_mp_show(struct seq_file *m, void *p)
 }
 DEFINE_SHOW_ATTRIBUTE(rkisp2_debug_dump_mi_mp);
 
+/*
+ * LDCH experiments (ldch_mode): everything a stall dump needs in one file,
+ * read while the stream runs. The ISP state (CTRL/CTRL1, raw interrupts,
+ * error, input flags), the MI state (status, raw interrupts, read/write
+ * control), gain (exclusive with LDCH), LDCH_STS (bit 0 enable, bits 25:24
+ * LUT mode, bit 29 map error, bit 31 force update) and its mesh DMA
+ * registers, CAC's mesh DMA for comparison, then the driver's view: the
+ * mode of this stream and the LDCH_STS samples of the last frame ends.
+ */
+static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
+{
+	static const struct rkisp2_debug_register registers[] = {
+		RKISP2_DEBUG_REG(VI_ICCL),
+		RKISP2_DEBUG_REG(ISP_CTRL),
+		RKISP2_DEBUG_REG3X(ISP_CTRL1),
+		RKISP2_DEBUG_REG(ISP_RIS),
+		RKISP2_DEBUG_REG(ISP_ERR),
+		RKISP2_DEBUG_REG(ISP_FLAGS_SHD),
+		RKISP2_DEBUG_REG(MI_CTRL),
+		RKISP2_DEBUG_REG(MI_STATUS),
+		RKISP2_DEBUG_REG(MI_RIS),
+		RKISP2_DEBUG_REG3X(MI_WR_CTRL2),
+		RKISP2_DEBUG_REG3X(MI_RD_CTRL2),
+		RKISP2_DEBUG_REG3X(GAIN_CTRL),
+		RKISP2_DEBUG_REG3X(LDCH_STS),
+		RKISP2_DEBUG_REG3X(MI_LUT_LDCH_RD_BASE),
+		RKISP2_DEBUG_REG3X(MI_LUT_LDCH_RD_H_WSIZE),
+		RKISP2_DEBUG_REG3X(MI_LUT_LDCH_RD_V_SIZE),
+		RKISP2_DEBUG_REG3X(CAC_CTRL),
+		RKISP2_DEBUG_REG3X(MI_LUT_CAC_RD_BASE),
+		{ /* Sentinel */ },
+	};
+	struct rkisp2_device *rkisp2 = m->private;
+	const struct rkisp2_ldch_exp *x = &rkisp2->params.ldch_exp;
+	u32 i, n, first;
+	int ret;
+
+	ret = rkisp2_debug_dump_regs(rkisp2, m, 0, registers);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "%*s: %u flags 0x%x on %d arm %d small %d\n",
+		   RKISP2_MAX_REG_LENGTH, "ldch_mode", READ_ONCE(x->mode),
+		   READ_ONCE(x->flags), READ_ONCE(rkisp2->params.ldch_on),
+		   READ_ONCE(x->arm), READ_ONCE(x->small));
+	seq_printf(m, "%*s: forced %u latched %u map_err %u first %u\n",
+		   RKISP2_MAX_REG_LENGTH, "ldch_updates", READ_ONCE(x->forced),
+		   READ_ONCE(x->latched), READ_ONCE(x->map_err),
+		   READ_ONCE(x->map_err_frame));
+	seq_printf(m, "%*s: %u complete %lu\n", RKISP2_MAX_REG_LENGTH,
+		   "frame_sequence", READ_ONCE(rkisp2->isp.frame_sequence),
+		   READ_ONCE(rkisp2->debug.complete_frames));
+
+	n = READ_ONCE(x->trace_n);
+	first = n > RKISP2_LDCH_TRACE_LEN ? n - RKISP2_LDCH_TRACE_LEN : 0;
+	for (i = first; i < n; i++)
+		seq_printf(m, "%*s: frame %u LDCH_STS 0x%08x\n",
+			   RKISP2_MAX_REG_LENGTH, "ldch_trace",
+			   x->trace[i % RKISP2_LDCH_TRACE_LEN].frame,
+			   x->trace[i % RKISP2_LDCH_TRACE_LEN].sts);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(rkisp2_debug_dump_ldch);
+
 #define RKISP2_DEBUG_DATA_COUNT_BINS	32
 #define RKISP2_DEBUG_DATA_COUNT_STEP	(4096 / RKISP2_DEBUG_DATA_COUNT_BINS)
 
@@ -512,6 +577,8 @@ void rkisp2_debug_init(struct rkisp2_device *rkisp2)
 			    &rkisp2_debug_dump_isp_regs_fops);
 	debugfs_create_file("mi_mp", 0444, regs_dir, rkisp2,
 			    &rkisp2_debug_dump_mi_mp_fops);
+	debugfs_create_file("ldch", 0444, regs_dir, rkisp2,
+			    &rkisp2_debug_dump_ldch_fops);
 }
 
 void rkisp2_debug_cleanup(struct rkisp2_device *rkisp2)

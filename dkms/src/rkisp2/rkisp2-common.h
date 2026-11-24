@@ -451,6 +451,44 @@ struct rkisp2_bay3d {
 #define RKISP2_MEAS_RAWAF		BIT(4)
 #define RKISP2_MEAS_DHAZ		BIT(5)	/* phase 4: dehaze stats */
 
+#define RKISP2_LDCH_TRACE_LEN		8
+
+/*
+ * struct rkisp2_ldch_exp - LDCH experiment state (module parameter ldch_mode,
+ * see rkisp2-params.c and README.md). Set at stream start; only used with
+ * ldch_experimental=1 on a single ISP. Shown in debugfs regs/ldch.
+ *
+ * @mode:	ldch_mode latched at stream start (0 without ldch_experimental)
+ * @flags:	RKISP2_LDCH_F_* of @mode
+ * @arm:	two-step enable: the mesh is programmed with LDCH off, the
+ *		next params application sets the enable
+ * @small:	clear the ISP_CTRL1 big mode bits (vendor's size rule)
+ * @seq:	apply_seq of the last application that changed LDCH
+ * @forced:	forced shadow updates issued while LDCH was on or changing
+ * @latched:	params applications left to the frame-boundary latch
+ * @map_err:	frame-end interrupts that saw LDCH_STS MAP_ERR (bit 29)
+ * @map_err_frame: frame sequence of the first of them
+ * @trace_n:	LDCH_STS samples taken (the last RKISP2_LDCH_TRACE_LEN kept)
+ * @trace:	frame sequence and LDCH_STS read at a frame end interrupt
+ *		while LDCH was on or armed
+ */
+struct rkisp2_ldch_exp {
+	u32 mode;
+	u32 flags;
+	bool arm;
+	bool small;
+	u32 seq;
+	u32 forced;
+	u32 latched;
+	u32 map_err;
+	u32 map_err_frame;
+	u32 trace_n;
+	struct {
+		u32 frame;
+		u32 sts;
+	} trace[RKISP2_LDCH_TRACE_LEN];
+};
+
 /*
  * struct rkisp2_params - ISP input parameters device
  *
@@ -472,6 +510,7 @@ struct rkisp2_bay3d {
  * @apply_seq:			incremented once per rkisp2_params_configure()
  * @cac:			CAC mesh buffers
  * @ldch:			LDCH mesh buffers
+ * @ldch_exp:			LDCH experiment mode state (ldch_mode)
  * @bay3d:			Bayer 3DNR buffers and their state
  */
 struct rkisp2_params {
@@ -499,6 +538,7 @@ struct rkisp2_params {
 	 * driver's record of the enable.
 	 */
 	bool ldch_on;
+	struct rkisp2_ldch_exp ldch_exp;
 
 	u32 apply_seq;
 	struct rkisp2_params_mesh cac;
