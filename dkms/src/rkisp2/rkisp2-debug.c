@@ -256,6 +256,22 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(DHAZ_HIST_REG0),
 		RKISP2_DEBUG_REG3X(DHAZ_HIST_REG31),
 		/* 3D LUT (CTRL bit 0 enable, UPDATE bit 0, table by DMA) */
+		/*
+		 * HDRMGE (CTRL bit 0 enable, bit 1 short base, bits 3:2 mode).
+		 * The coefficients are programmed while the module is disabled
+		 * on a single exposure, so they read back either way.
+		 */
+		RKISP2_DEBUG_REG3X(HDRMGE_CTRL),
+		RKISP2_DEBUG_REG3X(HDRMGE_GAIN0),
+		RKISP2_DEBUG_REG3X(HDRMGE_GAIN1),
+		RKISP2_DEBUG_REG3X(HDRMGE_GAIN2),
+		RKISP2_DEBUG_REG3X(HDRMGE_LIGHTZ),
+		RKISP2_DEBUG_REG3X(HDRMGE_MS_DIFF),
+		RKISP2_DEBUG_REG3X(HDRMGE_LM_DIFF),
+		RKISP2_DEBUG_REG3X(HDRMGE_DIFF_Y0),
+		RKISP2_DEBUG_REG3X(HDRMGE_DIFF_Y16),
+		RKISP2_DEBUG_REG3X(HDRMGE_OVER_Y0),
+		RKISP2_DEBUG_REG3X(HDRMGE_OVER_Y16),
 		/* BAY3D (CTRL bit 0 enable) and its in-place 3DNR buffers */
 		RKISP2_DEBUG_REG3X(BAY3D_CTRL),
 		RKISP2_DEBUG_REG3X(BAY3D_KALRATIO),

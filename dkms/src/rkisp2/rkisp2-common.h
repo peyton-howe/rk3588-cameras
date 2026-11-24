@@ -544,6 +544,16 @@ struct rkisp2_params {
 	bool ldch_on;
 	struct rkisp2_ldch_exp ldch_exp;
 
+	/*
+	 * HDR merge: the HDRMGE_CTRL value the driver last wrote (the register
+	 * can read back hardware status bits that are never written back),
+	 * whether the merge is running (module and gain bit on), and whether
+	 * the "left disabled" message was logged in this stream.
+	 */
+	u32 hdrmge_ctrl;
+	bool hdrmge_on;
+	bool hdrmge_logged;
+
 	u32 apply_seq;
 	struct rkisp2_params_mesh cac;
 	struct rkisp2_params_mesh ldch;

@@ -75,6 +75,7 @@ union rkisp2_params_block {
 	const struct rkisp2_params_cac *cac;
 	const struct rkisp2_params_ldch *ldch;
 	const struct rkisp2_params_bay3d *bay3d;
+	const struct rkisp2_params_hdrmge *hdrmge;
 	const __u8 *data;
 };
 
@@ -142,6 +143,8 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 			       union rkisp2_params_block block);
 static void rkisp2_params_bay3d(struct rkisp2_params *params,
 				union rkisp2_params_block block);
+static void rkisp2_params_hdrmge(struct rkisp2_params *params,
+				 union rkisp2_params_block block);
 
 typedef void (*rkisp2_params_handler)(struct rkisp2_params *params,
 				      const union rkisp2_params_block block);
@@ -195,6 +198,7 @@ rkisp2_params_handlers[] = {
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(CAC, cac, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(LDCH, ldch, PRE),
 	RKISP2_PARAMS_BLOCK_HANDLER_INFO(BAY3D, bay3d, PRE),
+	RKISP2_PARAMS_BLOCK_HANDLER_INFO(HDRMGE, hdrmge, PRE),
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -235,6 +239,7 @@ rkisp2_params_block_types_info[] = {
 	RKISP2_PARAMS_BLOCK_INFO(CAC, cac),
 	RKISP2_PARAMS_BLOCK_INFO(LDCH, ldch),
 	RKISP2_PARAMS_BLOCK_INFO(BAY3D, bay3d),
+	RKISP2_PARAMS_BLOCK_INFO(HDRMGE, hdrmge),
 };
 
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
@@ -256,6 +261,12 @@ static_assert(sizeof(struct rkisp2_params_af) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_cac) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_ldch) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_bay3d) % 8 == 0);
+static_assert(sizeof(struct rkisp2_params_hdrmge) % 8 == 0);
+/* The HDRMGE curve registers follow each other: 17 DIFF_Y, 17 OVER_Y. */
+static_assert(ISP3X_HDRMGE_DIFF_Y16 - ISP3X_HDRMGE_DIFF_Y0 ==
+	      (RKISP2_HDRMGE_CURVE_NUM - 1) * 4);
+static_assert(ISP3X_HDRMGE_OVER_Y16 - ISP3X_HDRMGE_OVER_Y0 ==
+	      (RKISP2_HDRMGE_CURVE_NUM - 1) * 4);
 /* The 11 CAC strength registers follow each other. */
 static_assert(ISP3X_CAC_STRENGTH10 - ISP3X_CAC_STRENGTH0 == 10 * 4);
 /* One 32-bit DMA word per 3D LUT sample. */
@@ -297,8 +308,9 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * joins this mask in the commit that adds (or wires) its module: LSC with
  * CNR (the first block whose result depends on the gain enable), then DRC,
  * dehaze and 3D LUT, then Bayer 3DNR with its DMA buffers (phase 4). HDR
- * merge joins only once two exposures reach the ISP; until then its bit is
- * ignored. Each
+ * merge never joins: RKISP2_GAIN_HDRMGE is set by rkisp2_params_hdrmge()
+ * itself, only while it runs a merge of two exposures, and the gain handler
+ * keeps it while that runs. Each
  * consumer's disable path clears its own bit, as vendor isp_*_enable() do.
  *
  * LDCH has no GAIN_CTRL bit. Vendor keeps gain and LDCH exclusive: gain
@@ -385,6 +397,26 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 				 ISP3X_BAY3D_RDSELF_UPD)
 /* Settle time after the ISP stop before the 3DNR memory is freed. */
 #define RKISP2_BAY3D_SETTLE_MS		50
+
+/*
+ * HDR merge. HDRMGE_CTRL bit 0 is the module enable, bit 1 the short frame
+ * base (vendor isp_hdrmge_config()) and bits 3:2 the exposure mode vendor's
+ * CSI setup writes (csi.c SW_HDRMGE_MODE_FRAMEX2). Nothing else of the
+ * register is written; the driver keeps what it wrote in params->hdrmge_ctrl
+ * and never reads the register back. ISP3X_GAIN_CTRL bit 31 reads back set
+ * on a running ISP (see rkisp2_params_gain()) and is not written back.
+ */
+#define RKISP2_HDRMGE_EN		ISP3X_MODULE_EN
+#define RKISP2_HDRMGE_S_BASE		BIT(1)
+#define RKISP2_HDRMGE_MODE_X2		BIT(2)
+#define RKISP2_GAIN_CTRL_STATUS		BIT(31)
+
+/* LDCH is on, or about to be: gain and LDCH exclude each other. */
+static bool rkisp2_params_ldch_active(struct rkisp2_params *params)
+{
+	return params->ldch_on || params->ldch_exp.arm ||
+	       rkisp2_read(params->rkisp2, ISP3X_LDCH_STS) & ISP3X_MODULE_EN;
+}
 
 static inline void
 rkisp2_param_set_bits(struct rkisp2_params *params, u32 reg, u32 bit_mask)
@@ -1557,6 +1589,12 @@ static void rkisp2_params_gain(struct rkisp2_params *params,
 		return;
 	}
 
+	/*
+	 * Vendor isp_gain_enable() adds the HDR merge bit while HDRMGE_CTRL
+	 * is enabled; here that is the merge the HDRMGE block is running.
+	 */
+	if (params->hdrmge_on)
+		ctrl |= RKISP2_GAIN_HDRMGE;
 	if (ctrl)
 		ctrl |= ISP3X_MODULE_EN;
 	/*
@@ -3604,6 +3642,120 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
 }
 
 /*
+ * Whether the ISP input carries two exposures of every frame for the HDR
+ * merge to combine. It does not: this driver feeds the ISP one exposure
+ * (sensor to the CSI receiver to the ISP, no second exposure and no HDR
+ * mode of the input mux). It becomes true when the rkcif side and the ISP
+ * input mux present a second exposure of each frame (vendor csi.c's
+ * HDR_RDBK_FRAME2 and HDR_FRAMEX2_DDR modes, the TDM path), and that is not
+ * part of the params work. rkisp2_params_hdrmge() is the only user, so
+ * the later feed work changes this function only.
+ */
+static bool rkisp2_hdr_two_exposures(const struct rkisp2_device *rkisp2)
+{
+	return false;
+}
+
+/* The GAIN_CTRL read-modify-write of the merge, minus the status bit. */
+static void rkisp2_params_hdrmge_gain(struct rkisp2_params *params, bool on)
+{
+	u32 val = rkisp2_read(params->rkisp2, ISP3X_GAIN_CTRL) &
+		  ~RKISP2_GAIN_CTRL_STATUS;
+
+	if (on)
+		val |= RKISP2_GAIN_HDRMGE | ISP3X_MODULE_EN;
+	else
+		val &= ~RKISP2_GAIN_HDRMGE;
+	rkisp2_write(params->rkisp2, ISP3X_GAIN_CTRL, val);
+}
+
+/*
+ * HDR merge. Vendor isp_hdrmge_config() (isp_params_v3x.c:2565-2614)
+ * writes the coefficients; vendor's isp_hdrmge_enable() is empty on ISP30
+ * (:2616-2619). The enable and the exposure mode are written by the CSI
+ * setup of an HDR stream (csi.c:333-358) and vendor's isp_gain_enable()
+ * then adds RKISP2_GAIN_HDRMGE to ISP3X_GAIN_CTRL (:3575-3576). Nothing
+ * here may do that on a single exposure: the merge would combine the frame
+ * with itself, a wrong image that looks like a successful enable.
+ *
+ * So the coefficients are always programmed, and the module is enabled
+ * together with its gain bit only when rkisp2_hdr_two_exposures() says the
+ * ISP is fed two exposures and LDCH is not on (gain is refused while LDCH
+ * is on). Otherwise the module is left disabled and the driver logs once
+ * per stream. The block is accepted either way. Disable clears the enable
+ * and the gain bit and leaves the coefficients. Both cores get everything:
+ * no coordinates here.
+ */
+static void rkisp2_params_hdrmge(struct rkisp2_params *params,
+				 union rkisp2_params_block block)
+{
+	const struct rkisp2_params_hdrmge *arg = block.hdrmge;
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	bool two, merge;
+	unsigned int i;
+	u32 ctrl;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		params->hdrmge_ctrl &= ~RKISP2_HDRMGE_EN;
+		rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, params->hdrmge_ctrl);
+		if (params->hdrmge_on)
+			rkisp2_params_hdrmge_gain(params, false);
+		params->hdrmge_on = false;
+		return;
+	}
+
+	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
+		return;
+
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_GAIN0,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->gain0, arg->gain0_inv));
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_GAIN1,
+		     RKISP2_CIF_ISP_PACK_2SHORT(arg->gain1, arg->gain1_inv));
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_GAIN2, arg->gain2);
+
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_LIGHTZ,
+		     RKISP2_CIF_ISP_PACK_4BYTE(arg->ms_diff_0p8,
+					       arg->ms_diff_0p15,
+					       arg->lm_diff_0p9,
+					       arg->lm_diff_0p15));
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_MS_DIFF,
+		     (arg->ms_scl & 0x7ff) |
+		     (arg->ms_thd0 & 0x3ff) << 12 |
+		     (u32)(arg->ms_thd1 & 0x3ff) << 22);
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_LM_DIFF,
+		     (arg->lm_scl & 0x7ff) |
+		     (arg->lm_thd0 & 0x3ff) << 12 |
+		     (u32)(arg->lm_thd1 & 0x3ff) << 22);
+
+	for (i = 0; i < RKISP2_HDRMGE_CURVE_NUM; i++) {
+		rkisp2_write(rkisp2, ISP3X_HDRMGE_DIFF_Y0 + 4 * i,
+			     RKISP2_CIF_ISP_PACK_2SHORT(arg->curve_0[i],
+							arg->curve_1[i]));
+		rkisp2_write(rkisp2, ISP3X_HDRMGE_OVER_Y0 + 4 * i, arg->e_y[i]);
+	}
+
+	two = rkisp2_hdr_two_exposures(rkisp2);
+	merge = two && !rkisp2_params_ldch_active(params);
+
+	ctrl = arg->s_base ? RKISP2_HDRMGE_S_BASE : 0;
+	if (merge)
+		ctrl |= RKISP2_HDRMGE_EN | RKISP2_HDRMGE_MODE_X2;
+	params->hdrmge_ctrl = ctrl;
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, ctrl);
+
+	if (merge || params->hdrmge_on)
+		rkisp2_params_hdrmge_gain(params, merge);
+	params->hdrmge_on = merge;
+
+	if (!merge && !params->hdrmge_logged) {
+		params->hdrmge_logged = true;
+		dev_info(rkisp2->dev,
+			 "hdrmge: %s, module left disabled\n",
+			 two ? "LDCH is on" : "the ISP is fed one exposure");
+	}
+}
+
+/*
  * Force the shadow update of a params application (ISP_CFG_UPD).
  *
  * LDCH pre-reads its mesh when it is enabled and the ISP gets a forced
@@ -3870,6 +4022,14 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	 * enables it again.
 	 */
 	params->ldch_on = false;
+	/*
+	 * HDR merge starts off in every stream, as vendor's CSI setup writes
+	 * the merge control for the input mode it finds (0 for one exposure).
+	 */
+	params->hdrmge_ctrl = 0;
+	params->hdrmge_on = false;
+	params->hdrmge_logged = false;
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, 0);
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
 		     rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
 		     ~(RKISP2_LDCH_STS_STATUS | ISP3X_LDCH_EN));

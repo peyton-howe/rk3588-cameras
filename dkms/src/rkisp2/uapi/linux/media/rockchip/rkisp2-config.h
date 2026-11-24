@@ -469,6 +469,7 @@ struct rkisp2_stats_dhaz {
  * @RKISP2_PARAMS_BLOCK_CAC: Chromatic aberration correction (PSF mesh DMA)
  * @RKISP2_PARAMS_BLOCK_LDCH: Horizontal lens distortion correction (mesh DMA)
  * @RKISP2_PARAMS_BLOCK_BAY3D: Bayer 3D (temporal) noise reduction
+ * @RKISP2_PARAMS_BLOCK_HDRMGE: HDR merge (inert until two exposures are fed)
  */
 enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_BLS,
@@ -507,6 +508,7 @@ enum rkisp2_params_block_type {
 	RKISP2_PARAMS_BLOCK_CAC,
 	RKISP2_PARAMS_BLOCK_LDCH,
 	RKISP2_PARAMS_BLOCK_BAY3D,
+	RKISP2_PARAMS_BLOCK_HDRMGE,
 };
 
 /**
@@ -1092,8 +1094,9 @@ struct rkisp2_params_cgc {
 /*
  * ISP3X_GAIN_CTRL consumer bits. The module enable bit is added by the
  * driver when any accepted bit is set. The driver ignores a bit until the
- * consuming module is wired: LSC, DRC, dehaze and the 3D LUT are
- * accepted; Bayer 3DNR and HDR merge are still ignored.
+ * consuming module is wired: LSC, DRC, dehaze, the 3D LUT and Bayer 3DNR
+ * are accepted. RKISP2_GAIN_HDRMGE is never taken from this block: the
+ * HDRMGE block sets it itself once two exposures are fed.
  */
 #define RKISP2_GAIN_HDRMGE	(1U << 1)
 #define RKISP2_GAIN_BAY3D	(1U << 4)
@@ -2517,6 +2520,71 @@ struct rkisp2_params_bay3d {
 	__u8 loswitch_protect;
 } __attribute__((aligned(8)));
 
+#define RKISP2_HDRMGE_CURVE_NUM		17
+
+/**
+ * struct rkisp2_params_hdrmge - HDR merge
+ *
+ * Identified by :c:type:`RKISP2_PARAMS_BLOCK_HDRMGE`.
+ * Vendor isp_hdrmge_config() (isp_params_v3x.c:2565-2614). The coefficients
+ * are always programmed, the module enable is not: the merge needs two
+ * exposures at the ISP input, and the driver does not feed them yet (that is
+ * rkcif plus the ISP input mux, not this block). Until it does, an enabled
+ * block is accepted at QBUF, the coefficients are written, the module stays
+ * disabled and the driver logs once per stream. A merge of a single exposure
+ * would write a wrong image that looks like a successful enable.
+ *
+ * Vendor's isp_hdrmge_enable() does nothing on ISP30: the enable and the
+ * exposure mode bits come from the CSI setup (csi.c SW_HDRMGE_EN and
+ * SW_HDRMGE_MODE_FRAMEX2) and RKISP2_GAIN_HDRMGE of ISP3X_GAIN_CTRL follows
+ * that enable (isp_gain_enable()). The driver sets both together once two
+ * exposures are fed, and only then, never from the GAIN block. Disable
+ * clears the module enable and that gain bit and leaves the coefficients.
+ *
+ * @header: The RkISP2 parameters block header
+ * @gain0: Long exposure gain, 16 bits
+ * @gain0_inv: Inverse of @gain0, 16 bits
+ * @gain1: Middle exposure gain, 16 bits
+ * @gain1_inv: Inverse of @gain1, 16 bits
+ * @gain2: Short exposure gain, 8 bits
+ * @s_base: Short frame is the base, 1 bit (HDRMGE_CTRL bit 1)
+ * @ms_diff_0p8: Middle/short difference at 0.8, 8 bits (vendor ms_dif_0p8)
+ * @ms_diff_0p15: Middle/short difference at 0.15, 8 bits
+ * @lm_diff_0p9: Long/middle difference at 0.9, 8 bits (vendor lm_dif_0p9)
+ * @lm_diff_0p15: Long/middle difference at 0.15, 8 bits (vendor lm_dif_0p15)
+ * @ms_scl: Middle/short scale, 11 bits
+ * @ms_thd0: Middle/short threshold 0, 10 bits
+ * @ms_thd1: Middle/short threshold 1, 10 bits
+ * @lm_scl: Long/middle scale, 11 bits
+ * @lm_thd0: Long/middle threshold 0, 10 bits
+ * @lm_thd1: Long/middle threshold 1, 10 bits
+ * @curve_0: Difference curve 0, one 16 bit register field per entry
+ * @curve_1: Difference curve 1, one 16 bit register field per entry
+ * @e_y: Over exposure curve, one register per entry
+ */
+struct rkisp2_params_hdrmge {
+	struct v4l2_isp_params_block_header header;
+	__u16 gain0;
+	__u16 gain0_inv;
+	__u16 gain1;
+	__u16 gain1_inv;
+	__u8 gain2;
+	__u8 s_base;
+	__u8 ms_diff_0p8;
+	__u8 ms_diff_0p15;
+	__u8 lm_diff_0p9;
+	__u8 lm_diff_0p15;
+	__u16 ms_scl;
+	__u16 ms_thd0;
+	__u16 ms_thd1;
+	__u16 lm_scl;
+	__u16 lm_thd0;
+	__u16 lm_thd1;
+	__u16 curve_0[RKISP2_HDRMGE_CURVE_NUM];
+	__u16 curve_1[RKISP2_HDRMGE_CURVE_NUM];
+	__u16 e_y[RKISP2_HDRMGE_CURVE_NUM];
+} __attribute__((aligned(8)));
+
 #define RKISP2_PARAMS_MAX_SIZE					\
 	(sizeof(struct rkisp2_params_bls)			+\
 	sizeof(struct rkisp2_params_awb_gains)			+\
@@ -2549,6 +2617,7 @@ struct rkisp2_params_bay3d {
 	sizeof(struct rkisp2_params_af)				+\
 	sizeof(struct rkisp2_params_cac)			+\
 	sizeof(struct rkisp2_params_ldch)			+\
-	sizeof(struct rkisp2_params_bay3d))
+	sizeof(struct rkisp2_params_bay3d)			+\
+	sizeof(struct rkisp2_params_hdrmge))
 
 #endif /* _UAPI_RKISP2_CONFIG_H */
