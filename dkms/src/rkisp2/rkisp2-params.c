@@ -340,8 +340,20 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * vendor never writes it; written only when it reads set).
  */
 #define RKISP2_LDCH_F_TWO_STEP		BIT(3)
+/*
+ * SMALL: vendor's big mode rule for the whole stream. Vendor sets
+ * ISP_CTRL1 BIGMODE_FORCE_EN | BIGMODE_MANUAL only when the input is wider
+ * than 2688 or larger than 2688x1536 (rkisp_params_check_bigmode_v3x(),
+ * rkisp_params_first_cfg_v3x(), isp_params_v3x.c:15-16, 4377-4379,
+ * 4431-4433); this driver's HIST_BIG and CAC handlers always set them.
+ * With SMALL and a small sink every params application clears them again.
+ */
+#define RKISP2_LDCH_F_SMALL		BIT(4)
+#define RKISP2_BIGMODE_WIDTH		2688
+#define RKISP2_BIGMODE_SIZE		(2688 * 1536)
+#define RKISP2_BIGMODE_BITS		(ISP3X_BIGMODE_FORCE_EN | ISP3X_BIGMODE_MANUAL)
 /* The highest ldch_mode */
-#define RKISP2_LDCH_MODE_MAX		4
+#define RKISP2_LDCH_MODE_MAX		5
 
 #define RKISP2_GAIN_SUPPORTED	(RKISP2_GAIN_LSC | RKISP2_GAIN_DRC | \
 				 RKISP2_GAIN_DHAZ | RKISP2_GAIN_3DLUT | \
@@ -3204,6 +3216,8 @@ static u32 rkisp2_ldch_mode_flags(u32 mode)
 		       RKISP2_LDCH_F_TWO_STEP;
 	case 4:		/* mode 2 with the mesh latched a frame before the enable */
 		return RKISP2_LDCH_F_LATCH_ON | RKISP2_LDCH_F_TWO_STEP;
+	case 5:		/* mode 2 without big mode at vendor's small sizes */
+		return RKISP2_LDCH_F_LATCH_ON | RKISP2_LDCH_F_SMALL;
 	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
 	default:
 		return RKISP2_LDCH_F_GUARD;
@@ -3630,6 +3644,19 @@ static void rkisp2_params_ldch_prepare(struct rkisp2_params *params)
 }
 
 /*
+ * End of a params application (ldch_mode flag SMALL): undo the big mode bits
+ * the HIST_BIG or CAC handler set, before the shadow update, so the stream
+ * runs in vendor's small mode at sizes where vendor never sets them.
+ */
+static void rkisp2_params_ldch_finish(struct rkisp2_params *params)
+{
+	if (params->ldch_exp.small &&
+	    rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL1) & RKISP2_BIGMODE_BITS)
+		rkisp2_param_clear_bits(params, ISP3X_ISP_CTRL1,
+					RKISP2_BIGMODE_BITS);
+}
+
+/*
  * Whether this params application leaves its writes to the frame-boundary
  * latch instead of forcing the shadow update (ldch_mode flags LATCH_*).
  * @was_on: LDCH was on before the application.
@@ -3683,6 +3710,8 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 
 		info->handler(params, block);
 	}
+
+	rkisp2_params_ldch_finish(params);
 
 	/* update shadow register immediately (unless an LDCH mode says not to) */
 	if (!rkisp2_params_ldch_skip_upd(params, ldch_was_on))
@@ -3775,6 +3804,9 @@ static void rkisp2_params_ldch_start(struct rkisp2_params *params,
 	memset(x, 0, sizeof(*x));
 	x->mode = mode;
 	x->flags = rkisp2_ldch_mode_flags(mode);
+	x->small = (x->flags & RKISP2_LDCH_F_SMALL) &&
+		   sink->width <= RKISP2_BIGMODE_WIDTH &&
+		   sink->width * sink->height <= RKISP2_BIGMODE_SIZE;
 	if (ldch_experimental)
 		dev_info(params->rkisp2->dev,
 			 "LDCH experimental: ldch_mode %u (flags 0x%x) for %ux%u\n",

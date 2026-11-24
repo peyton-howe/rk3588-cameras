@@ -56,6 +56,7 @@ ldch_mode N"), and warns once per stream at the first frame end that sees
 | 2 | only for the buffer that enables LDCH from off, none while it is on | bit 0 stays set; one pre-read at the enable, then frame-end pre-reads only (vendor stream start) |
 | 3 | as mode 1 | two-step enable: the LDCH buffer writes base/sizes with bit 0 clear, the next buffer sets bit 0 (after writing `MAP_ERR` back if it reads set) |
 | 4 | as mode 2 (the mesh buffer and the enable buffer are both forced, LDCH off before each) | two-step enable as mode 3 |
+| 5 | as mode 2 | vendor big mode rule for the whole stream: `ISP_CTRL1` bits 28/29 cleared after every buffer when the sink is at most 2688 wide and 2688x1536 (HIST_BIG/CAC always set them; vendor only above that). Changes the HIST_BIG grid; do not combine with CAC |
 
 Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
 `ISP_CTRL1`, `ISP_RIS`, `ISP_ERR`, `ISP_FLAGS_SHD`, `MI_CTRL`, `MI_STATUS`,
