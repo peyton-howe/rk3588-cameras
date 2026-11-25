@@ -3206,13 +3206,11 @@ static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
  * LDCH_STS reports MAP_ERR (bit 29) and no further frame ends arrive until
  * the stream stops (board phase4a2, phase4b and phase4c, with and without
  * the pre-read guard, with one mesh and with two). The mesh, its sizes and
- * the registers match vendor and rkaiq; the remaining difference was that
- * this driver forced a shadow update for every params buffer, which
- * vendor's single-sensor path never does while streaming. Readback streams
- * no longer do (rkisp2_params_isr()), except with ldch_experimental=1, whose
- * ldch_mode policies were measured with the forced update; whether LDCH
- * works without it is untested. Until then an enabled LDCH block is
- * rejected at QBUF, so userspace cannot stall the camera.
+ * the registers match vendor and rkaiq; the remaining difference is that
+ * this driver forces a shadow update for every params buffer (in readback
+ * only between frames, rkisp2_params_isr()), which vendor's single-sensor
+ * path never does while streaming. Until that is resolved an enabled LDCH
+ * block is rejected at QBUF, so userspace cannot stall the camera.
  * ldch_experimental=1 (load time only) lets it through for board tests.
  * See docs/isp30-params-handoff.md.
  */
@@ -3258,21 +3256,22 @@ MODULE_PARM_DESC(ldch_mode,
 
 /*
  * A readback stream applies each params buffer at the idle point between
- * two raw frames (rkisp2_dmarx_isp_frame_end()), before the next read is
- * started. Like vendor's single-sensor readback, which applies params before
- * the trigger and forces ISP_CFG_UPD only for a readback mode change, several
- * sensors or a double frame (rkisp_trigger_read_back(), rkisp.c:773-777,
- * 801-808, 921-941), the shadow registers are then left to CFG_UPD_PERMANENT,
- * which latches them at the start of the next frame: vendor's online path
- * relies on that, applying at FRAME for the next frame without a forced
- * update (isp_params_v3x.c:4818-4822). The next frame is the read about to be
- * started, so a forced update there gives the same frame. Y forces the update
- * at the idle point again (still never into a running frame).
+ * two raw frames (rkisp2_dmarx_isp_frame_end()), with no frame in flight,
+ * then forces the shadow update (ISP_CFG_UPD) and only then starts the next
+ * read. The overload wedge came from forcing the update into a frame that
+ * had already started; at the idle point nothing is running.
+ *
+ * N leaves the shadow update to CFG_UPD_PERMANENT instead, as vendor's
+ * single-sensor readback does (it forces only for a readback mode change,
+ * several sensors or a double frame, rkisp.c:773-777, 921-941). On the
+ * board that left the 3A engines without results: AE lite mean 0 and big AE
+ * done=0 on every frame, a near-empty AWB RAM (readback-board.md), while
+ * the forced update had them all working. Kept for experiments only.
  */
-static bool rawrd_force_upd;
+static bool rawrd_force_upd = true;
 module_param(rawrd_force_upd, bool, 0644);
 MODULE_PARM_DESC(rawrd_force_upd,
-		 "Force the shadow update for readback params applied between frames (default N: latched at the next frame start)");
+		 "Force the shadow update for readback params applied between frames (default Y; N empties the 3A stats)");
 
 /* The RKISP2_LDCH_F_* flags of one ldch_mode. */
 static u32 rkisp2_ldch_mode_flags(u32 mode)
@@ -3999,8 +3998,9 @@ void rkisp2_params_isr(struct rkisp2_params *params, bool idle)
 		return;
 
 	/*
-	 * The LDCH experiment keeps the forced update: the ldch_mode policies
-	 * are defined against it (and LDCH is refused without it).
+	 * Readback idle point: force the update unless rawrd_force_upd=N (an
+	 * experiment). The LDCH experiment always keeps it: the ldch_mode
+	 * policies are defined against the forced update.
 	 */
 	params->rdbk_latch = idle && !READ_ONCE(rawrd_force_upd) &&
 			     !ldch_experimental;

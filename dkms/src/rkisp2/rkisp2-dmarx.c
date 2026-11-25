@@ -426,9 +426,10 @@ static void rkisp2_rdbk_retire(struct rkisp2_device *rkisp2,
 /*
  * The frame in flight has ended (dmarx->lock held): its raw buffers are
  * read, and the ISP is idle until the next read starts. Apply the next
- * params buffer now, before that read (vendor rkisp_trigger_read_back()):
- * the stats of the frame were read at its FRAME, before this, and the lock
- * keeps buf_queue from starting a read until the params are in.
+ * params buffer now and force its shadow update (rkisp2_params_isr()),
+ * before that read (vendor rkisp_trigger_read_back()): the stats of the
+ * frame were read at its FRAME, before this, and the lock keeps buf_queue
+ * from starting a read until the params are in and latched.
  */
 static void rkisp2_rdbk_done(struct rkisp2_device *rkisp2)
 {

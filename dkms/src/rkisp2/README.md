@@ -22,10 +22,8 @@ one mesh as well as with two. The mesh layout, its sizes (`H_WSIZE` words,
 16x8 px grid), the encoding and the registers match vendor and rkaiq. The
 remaining known difference is that this driver forced a shadow update
 (`ISP_CFG_UPD`) for every params buffer, which vendor's single-sensor path
-never does while streaming. Readback streams now apply params between two
-frames and leave the update to the next frame start (see "Readback" below),
-except with `ldch_experimental=1`: the `ldch_mode` policies below are
-defined against the forced update, so that keeps it.
+never does while streaming. Readback streams still force it, but only
+between two frames, with no frame in flight (see "Readback" below).
 
 Until that is resolved, `buf_prepare` rejects an enabled LDCH block with
 `-EINVAL` ("LDCH unsupported: stalls the ISP (MAP_ERR)"). A disable is
@@ -134,10 +132,12 @@ sees fewer frames but no sequence gap. Input faster than the ISP (3DNR at
 high frame rates, full resolution above ~55 fps) therefore drops frames
 instead of stopping the ISP.
 
-Params applied between frames leave the shadow update to the next frame
-start (`CFG_UPD_PERMANENT`), as vendor's single-sensor readback does.
-`rawrd_force_upd=Y` (0644) forces it there again, for an A/B. Stream start
-and `ldch_experimental=1` keep the forced update.
+Params applied between frames are latched at once (`ISP_CFG_UPD`), with
+no frame in flight, before the next read starts. `rawrd_force_upd=N`
+(0644, experiments only) leaves the update to `CFG_UPD_PERMANENT`, as
+vendor's single-sensor readback does. On the board that emptied the 3A
+statistics (AE lite mean 0 and big AE `done=0` on every frame), so the
+default is Y. `ldch_experimental=1` always forces.
 
 debugfs (`/sys/kernel/debug/<isp>/`):
 
@@ -146,7 +146,7 @@ debugfs (`/sys/kernel/debug/<isp>/`):
 | `rawrd_frameloss` | raw buffers returned unread |
 | `rawrd_kick_isr` | reads started at a frame end (a buffer was waiting: backlog) |
 | `rawrd_kick_idle` | reads started with the ISP idle (`buf_queue`, stream start) |
-| `params_latched` | params applications left to the frame-start latch |
+| `params_latched` | params applied but not latched by a forced update (0 unless `rawrd_force_upd=N`) |
 | `rawrd_watchdog` | watchdog actions (below) |
 
 **Watchdog (`rawrd_timeout_ms`, 0644, default 1000, 0 = off).** A frame
