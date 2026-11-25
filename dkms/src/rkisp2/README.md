@@ -95,6 +95,46 @@ For a guarded board test only:
     sudo reboot
     cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 16
 
+## Readback (`rawrd_queue_max`, `rawrd_force_upd`)
+
+libcamera feeds the ISP from memory: rkcif writes each raw frame, libcamera
+queues it into `rkisp2_rawrd0`, and the ISP reads it back. As in vendor's
+driver (`rkisp_check_idle()`), one raw frame is in flight at a time:
+
+1. A read starts (`CSI2RX_CTRL0` enable, the same register as `MIPI_CTRL`)
+   only when no frame is in flight: from `buf_queue` if the ISP is idle,
+   otherwise when the frame before has ended.
+2. A frame has ended when its ISP FRAME and the MI frame end of every
+   output path that writes it have been handled, in either order. Its stats
+   are read at FRAME. Its raw buffer is returned then.
+3. At that point the next params buffer is applied, with no frame in
+   flight, and then the next read starts.
+
+A raw buffer that arrives while a frame is in flight waits. If more than
+`rawrd_queue_max` (0644, default 1; 0 = no limit) are waiting, the oldest
+is returned unread (`VB2_BUF_STATE_ERROR`) and counted. libcamera queues it
+back to VICAP, and since request sequences come from the ISP `V_START`, it
+sees fewer frames but no sequence gap. Input faster than the ISP (3DNR at
+high frame rates, full resolution above ~55 fps) therefore drops frames
+instead of stopping the ISP.
+
+Params applied between frames leave the shadow update to the next frame
+start (`CFG_UPD_PERMANENT`), as vendor's single-sensor readback does.
+`rawrd_force_upd=Y` (0644) forces it there again, for an A/B. Stream start
+and `ldch_experimental=1` keep the forced update.
+
+debugfs (`/sys/kernel/debug/<isp>/`):
+
+| file | counts |
+| --- | --- |
+| `rawrd_frameloss` | raw buffers returned unread |
+| `rawrd_kick_isr` | reads started at a frame end (a buffer was waiting: backlog) |
+| `rawrd_kick_idle` | reads started with the ISP idle (`buf_queue`, stream start) |
+| `params_latched` | params applications left to the frame-start latch |
+
+The stream-stop and storm dumps end their MI line with
+`readback busy V_START ends ... of ... frameloss ...`.
+
 ## ISP interrupts
 
 The ISP has two interrupt lines: `isp_irq` (ISP and 3A status, level-high,

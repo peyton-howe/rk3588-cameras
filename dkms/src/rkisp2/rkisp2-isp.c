@@ -283,7 +283,7 @@ static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
 		   rkisp2_read(rkisp2, ISP_ISP3A_MIS),
 		   rkisp2_read(rkisp2, ISP_ISP3A_IMSC));
 	dev_printk(level, rkisp2->dev,
-		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu\n",
+		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu, readback busy %d V_START %d ends 0x%08x of 0x%08x frameloss %lu\n",
 		   why,
 		   rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
 		   rkisp2_read(rkisp2, RKISP2_CIF_MI_MIS),
@@ -297,7 +297,11 @@ static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
 		   READ_ONCE(rkisp2->params.bay3d.state),
 		   streaming[0], curr[0], queued[0],
 		   streaming[1], curr[1], queued[1],
-		   streaming[2], curr[2], queued[2], free_stats);
+		   streaming[2], curr[2], queued[2], free_stats,
+		   READ_ONCE(rkisp2->dmarx.busy), READ_ONCE(rkisp2->dmarx.vstart),
+		   READ_ONCE(rkisp2->dmarx.ends),
+		   READ_ONCE(rkisp2->dmarx.ends_mask),
+		   rkisp2->debug.rawrd_frameloss);
 }
 
 static void rkisp2_isp_stop(struct rkisp2_isp *isp)

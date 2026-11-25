@@ -570,6 +570,14 @@ void rkisp2_debug_init(struct rkisp2_device *rkisp2)
 			     &debug->frame_drop[RKISP2_SELFPATH]);
 	debugfs_create_ulong("complete_frames", 0444, debug->debugfs_dir,
 			     &debug->complete_frames);
+	debugfs_create_ulong("rawrd_frameloss", 0444, debug->debugfs_dir,
+			     &debug->rawrd_frameloss);
+	debugfs_create_ulong("rawrd_kick_isr", 0444, debug->debugfs_dir,
+			     &debug->rawrd_kick_isr);
+	debugfs_create_ulong("rawrd_kick_idle", 0444, debug->debugfs_dir,
+			     &debug->rawrd_kick_idle);
+	debugfs_create_ulong("params_latched", 0444, debug->debugfs_dir,
+			     &rkisp2->params.rdbk_latched);
 	debugfs_create_ulong("stats3a_hist_ch0_count", 0444, debug->debugfs_dir,
 			     &debug->stats3a_hist_ch0_count);
 	debugfs_create_ulong("stats3a_hist_ch1_count", 0444, debug->debugfs_dir,
