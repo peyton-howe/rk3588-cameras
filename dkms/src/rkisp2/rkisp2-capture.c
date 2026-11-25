@@ -968,6 +968,7 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 {
 	struct rkisp2_device *rkisp2 = cap->rkisp2;
 	struct rkisp2_capture *other = &rkisp2->capture_devs[cap->id ^ 1];
+	bool forced = !other->is_streaming;
 
 	cap->ops->set_data_path(cap);
 	cap->ops->config(cap);
@@ -987,7 +988,7 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 	 * also required because the second FE maybe corrupt especially when
 	 * run at 120fps.
 	 */
-	if (!other->is_streaming) {
+	if (forced) {
 		u32 reg;
 
 		/* Force cfg update.  */
@@ -1002,6 +1003,7 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 
 	spin_unlock_irq(&cap->buf.lock);
 	cap->is_streaming = true;
+	rkisp2_dmarx_path_started(cap, forced);
 }
 
 static void rkisp2_cap_stream_disable(struct rkisp2_capture *cap)

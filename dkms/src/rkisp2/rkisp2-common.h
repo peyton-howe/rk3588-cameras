@@ -267,9 +267,33 @@ struct rkisp2_dmarx_chan {
 	bool streaming;
 };
 
+/* The ISP FRAME bit of struct rkisp2_dmarx ends (MI frame ends use 0-1) */
+#define RKISP2_RDBK_ISP_FRAME	BIT(31)
+
+/*
+ * struct rkisp2_dmarx - ISP memory read (readback) channels
+ *
+ * One raw frame is in flight at a time, as in vendor's rkisp_check_idle():
+ * a read starts only when the ISP FRAME and every MI frame end of the
+ * previous one have been handled.
+ *
+ * @chan:	the rawrd channels
+ * @num_chans:	number of channels
+ * @lock:	protects the fields below; taken before a chan->buf_lock
+ * @busy:	a read was started and its frame has not ended yet
+ * @vstart:	the ISP V_START of the frame in flight was handled
+ * @ends:	frame ends of the frame in flight handled so far: the MI frame
+ *		end bits (RKISP2_CIF_MI_FRAME()) and RKISP2_RDBK_ISP_FRAME
+ * @ends_mask:	the frame ends the frame in flight waits for
+ */
 struct rkisp2_dmarx {
 	struct rkisp2_dmarx_chan chan[RKISP2_RAWRD_MAX];
 	unsigned int num_chans;
+	spinlock_t lock; /* the readback state */
+	bool busy;
+	bool vstart;
+	u32 ends;
+	u32 ends_mask;
 };
 
 /*
@@ -914,6 +938,9 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx);
 irqreturn_t rkisp2_capture_isr(int irq, void *ctx);
 irqreturn_t rkisp2_mipi_isr(int irq, void *ctx);
 void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
+void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
+bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
+void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
 void rkisp2_params_isr(struct rkisp2_params *params);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
 

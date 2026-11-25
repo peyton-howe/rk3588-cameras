@@ -293,6 +293,100 @@ static void rkisp2_rawrd_update_mi(struct rkisp2_dmarx_chan *chan,
 		__func__, chan->cfg->name, &buf->buff_addr[0]);
 }
 
+/*
+ * The frame ends a read waits for: the ISP FRAME, and the MI frame end of
+ * each output path that writes the frame (streaming and not stopping).
+ * Vendor reads MI_CTRL_SHD for the paths (rkisp_check_mi_ends_mask()); the
+ * capture state is used here because rawrd starts before the paths do
+ * (rkisp2_dmarx_path_started() covers that window).
+ */
+static u32 rkisp2_rdbk_ends_mask(struct rkisp2_device *rkisp2)
+{
+	u32 mask = RKISP2_RDBK_ISP_FRAME;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rkisp2->capture_devs); i++) {
+		struct rkisp2_capture *cap = &rkisp2->capture_devs[i];
+
+		if (READ_ONCE(cap->is_streaming) && !READ_ONCE(cap->is_stopping))
+			mask |= RKISP2_CIF_MI_FRAME(cap);
+	}
+	return mask;
+}
+
+/* A read was started (dmarx->lock held): a new frame is in flight. */
+static void rkisp2_rdbk_kicked(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+
+	lockdep_assert_held(&dmarx->lock);
+	dmarx->busy = true;
+	dmarx->vstart = false;
+	dmarx->ends = 0;
+	dmarx->ends_mask = rkisp2_rdbk_ends_mask(rkisp2);
+}
+
+/*
+ * Frame ends @ends of the frame in flight were handled (dmarx->lock held).
+ * Returns true if that completed the frame.
+ */
+static bool rkisp2_rdbk_ended(struct rkisp2_dmarx *dmarx, u32 ends)
+{
+	lockdep_assert_held(&dmarx->lock);
+	if (!dmarx->busy)
+		return false;
+	dmarx->ends |= ends & dmarx->ends_mask;
+	if (dmarx->ends != dmarx->ends_mask)
+		return false;
+	dmarx->busy = false;
+	return true;
+}
+
+/*
+ * An output path started (rkisp2_cap_stream_enable()). @forced: its MI
+ * configuration was force-updated, so it writes the next frame that starts.
+ * If the frame in flight has not started yet (rawrd streams on before the
+ * capture paths, so the first read can be started before them), it then
+ * waits for this path's frame end too.
+ */
+void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced)
+{
+	struct rkisp2_dmarx *dmarx = &cap->rkisp2->dmarx;
+	unsigned long flags;
+
+	if (!forced)
+		return;
+	spin_lock_irqsave(&dmarx->lock, flags);
+	if (dmarx->busy && !dmarx->vstart)
+		dmarx->ends_mask |= RKISP2_CIF_MI_FRAME(cap);
+	spin_unlock_irqrestore(&dmarx->lock, flags);
+}
+
+/* ISP V_START handled: the frame in flight has started. */
+void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+
+	spin_lock(&dmarx->lock);
+	if (dmarx->busy)
+		dmarx->vstart = true;
+	spin_unlock(&dmarx->lock);
+}
+
+/*
+ * ISP FRAME handled, after the stats were read. Returns true if a readback
+ * stream owns the params application of this frame end.
+ */
+bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+
+	spin_lock(&dmarx->lock);
+	rkisp2_rdbk_ended(dmarx, RKISP2_RDBK_ISP_FRAME);
+	spin_unlock(&dmarx->lock);
+	return false;
+}
+
 static void rkisp2_rawrd_return_all_buffers(struct rkisp2_dmarx_chan *chan,
 					    enum vb2_buffer_state state)
 {
@@ -319,6 +413,10 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status)
 
 	dev_dbg(rkisp2->dev, "dmarx isr: status=0x%x\n", status);
 
+	spin_lock(&dmarx->lock);
+	rkisp2_rdbk_ended(dmarx, status & ~RKISP2_RDBK_ISP_FRAME);
+	spin_unlock(&dmarx->lock);
+
 	for (i = 0; i < dmarx->num_chans; i++) {
 		struct rkisp2_dmarx_chan *chan = &dmarx->chan[i];
 		struct rkisp2_buffer *done = NULL;
@@ -338,8 +436,12 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status)
 		}
 		spin_unlock(&chan->buf_lock);
 
-		if (chan->curr_buf)
+		if (chan->curr_buf) {
 			rkisp2_rawrd_update_mi(chan, chan->curr_buf);
+			spin_lock(&dmarx->lock);
+			rkisp2_rdbk_kicked(rkisp2);
+			spin_unlock(&dmarx->lock);
+		}
 
 		if (done)
 			vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
@@ -406,8 +508,12 @@ static void rkisp2_rawrd_buf_queue(struct vb2_buffer *vb)
 	}
 	spin_unlock_irq(&chan->buf_lock);
 
-	if (start)
+	if (start) {
 		rkisp2_rawrd_update_mi(chan, buf);
+		spin_lock_irq(&chan->rkisp2->dmarx.lock);
+		rkisp2_rdbk_kicked(chan->rkisp2);
+		spin_unlock_irq(&chan->rkisp2->dmarx.lock);
+	}
 }
 
 static void rkisp2_rawrd_stop_streaming(struct vb2_queue *queue)
@@ -470,7 +576,13 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 	chan->curr_buf = buf;
 	spin_unlock_irq(&chan->buf_lock);
 
-	rkisp2_rawrd_update_mi(chan, buf);
+	spin_lock_irq(&rkisp2->dmarx.lock);
+	rkisp2->dmarx.busy = false;
+	if (buf) {
+		rkisp2_rawrd_update_mi(chan, buf);
+		rkisp2_rdbk_kicked(rkisp2);
+	}
+	spin_unlock_irq(&rkisp2->dmarx.lock);
 
 	// Enable CSI2 Receiver
 	val = rkisp2_read(rkisp2,  CSI2RX_CTRL0);
@@ -680,6 +792,7 @@ int rkisp2_dmarx_register(struct rkisp2_device *rkisp2)
 	int ret;
 
 	dmarx->num_chans = RKISP2_RAWRD_MAX;
+	spin_lock_init(&dmarx->lock);
 
 	for (i = 0; i < dmarx->num_chans; i++) {
 		struct rkisp2_dmarx_chan *chan = &dmarx->chan[i];

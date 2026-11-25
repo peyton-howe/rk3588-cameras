@@ -1132,11 +1132,13 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		if (frame_complete)
 			rkisp2_stats_isr_eof(&rkisp2->stats);
 		rkisp2_params_isr(&rkisp2->params);
+		rkisp2_dmarx_isp_frame_end(rkisp2);
 	}
 
 	/* Vertical sync signal, starting generating new frame */
 	if (status & RKISP2_CIF_ISP_V_START) {
 		rkisp2->isp.frame_sequence++;
+		rkisp2_dmarx_isp_vstart(rkisp2);
 		rkisp2_isp_queue_event_sof(&rkisp2->isp);
 		/* Count only: a WARN stack dump here ran ~37 ms with IRQs off. */
 		if (status & RKISP2_CIF_ISP_FRAME) {
