@@ -1120,19 +1120,23 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 	 * Finish frame n before a V_START in the same status starts n + 1:
 	 * first read frame n's stats, then apply the params queued for n + 1,
 	 * in vendor's order (rkisp_isp_isr(): rkisp_stats_isr(), then "update
-	 * changed configs"). Applying params forces a shadow update
-	 * (ISP_CFG_UPD) and rewrites measurement engines (RAWAF is turned off
-	 * and on to be reprogrammed), so stats read after it are not frame
-	 * n's, and the engines a params block enables or disables would be
-	 * those of frame n + 1.
+	 * changed configs"). Applying params rewrites measurement engines
+	 * (RAWAF is turned off and on to be reprogrammed) and, outside
+	 * readback, forces a shadow update (ISP_CFG_UPD), so stats read after
+	 * it are not frame n's, and the engines a params block enables or
+	 * disables would be those of frame n + 1.
 	 */
 	if (status & RKISP2_CIF_ISP_FRAME) {
 		rkisp2->debug.complete_frames++;
 		/* AE lite has no done bit: only complete stats after both cores. */
 		if (frame_complete)
 			rkisp2_stats_isr_eof(&rkisp2->stats);
-		rkisp2_params_isr(&rkisp2->params);
-		rkisp2_dmarx_isp_frame_end(rkisp2);
+		/*
+		 * Readback: the params go in once the MI frame ends are in
+		 * too, with no frame in flight, before the next raw read.
+		 */
+		if (!rkisp2_dmarx_isp_frame_end(rkisp2))
+			rkisp2_params_isr(&rkisp2->params, false);
 	}
 
 	/* Vertical sync signal, starting generating new frame */

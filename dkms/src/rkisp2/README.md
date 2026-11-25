@@ -20,9 +20,12 @@ and no further frame ends arrive until the stream stops; a new stream
 recovers. This happened with and without the 50 us pre-read guard, and with
 one mesh as well as with two. The mesh layout, its sizes (`H_WSIZE` words,
 16x8 px grid), the encoding and the registers match vendor and rkaiq. The
-remaining known difference is that this driver forces a shadow update
+remaining known difference is that this driver forced a shadow update
 (`ISP_CFG_UPD`) for every params buffer, which vendor's single-sensor path
-never does while streaming.
+never does while streaming. Readback streams now apply params between two
+frames and leave the update to the next frame start (see "Readback" below),
+except with `ldch_experimental=1`: the `ldch_mode` policies below are
+defined against the forced update, so that keeps it.
 
 Until that is resolved, `buf_prepare` rejects an enabled LDCH block with
 `-EINVAL` ("LDCH unsupported: stalls the ISP (MAP_ERR)"). A disable is

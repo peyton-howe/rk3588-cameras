@@ -409,11 +409,15 @@ static void rkisp2_rdbk_retire(struct rkisp2_device *rkisp2,
 
 /*
  * The frame in flight has ended (dmarx->lock held): its raw buffers are
- * read, and the ISP is idle until the next read starts.
+ * read, and the ISP is idle until the next read starts. Apply the next
+ * params buffer now, before that read (vendor rkisp_trigger_read_back()):
+ * the stats of the frame were read at its FRAME, before this, and the lock
+ * keeps buf_queue from starting a read until the params are in.
  */
 static void rkisp2_rdbk_done(struct rkisp2_device *rkisp2)
 {
 	rkisp2_rdbk_retire(rkisp2, VB2_BUF_STATE_DONE);
+	rkisp2_params_isr(&rkisp2->params, true);
 	if (rkisp2_rdbk_kick(rkisp2))
 		rkisp2->debug.rawrd_kick_isr++;
 }
@@ -489,16 +493,22 @@ void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2)
 
 /*
  * ISP FRAME handled, after the stats were read. Returns true if a readback
- * stream owns the params application of this frame end.
+ * stream owns the params application of this frame end: it happens when the
+ * frame has ended (rkisp2_rdbk_done()), or now if no read is in flight.
  */
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2)
 {
 	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	bool rdbk;
 
 	spin_lock(&dmarx->lock);
-	rkisp2_rdbk_ended(rkisp2, RKISP2_RDBK_ISP_FRAME);
+	rdbk = rkisp2_rdbk_streaming(dmarx);
+	if (dmarx->busy)
+		rkisp2_rdbk_ended(rkisp2, RKISP2_RDBK_ISP_FRAME);
+	else if (rdbk)
+		rkisp2_params_isr(&rkisp2->params, true);
 	spin_unlock(&dmarx->lock);
-	return false;
+	return rdbk;
 }
 
 /* MI frame ends handled (rkisp2_capture_isr()). */

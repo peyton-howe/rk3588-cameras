@@ -3252,6 +3252,24 @@ module_param_cb(ldch_mode, &rkisp2_ldch_mode_ops, &ldch_mode, 0644);
 MODULE_PARM_DESC(ldch_mode,
 		 "LDCH experiment mode, read at stream start, needs ldch_experimental=1 (default 0, see README)");
 
+/*
+ * A readback stream applies each params buffer at the idle point between
+ * two raw frames (rkisp2_dmarx_isp_frame_end()), before the next read is
+ * started. Like vendor's single-sensor readback, which applies params before
+ * the trigger and forces ISP_CFG_UPD only for a readback mode change, several
+ * sensors or a double frame (rkisp_trigger_read_back(), rkisp.c:773-777,
+ * 801-808, 921-941), the shadow registers are then left to CFG_UPD_PERMANENT,
+ * which latches them at the start of the next frame: vendor's online path
+ * relies on that, applying at FRAME for the next frame without a forced
+ * update (isp_params_v3x.c:4818-4822). The next frame is the read about to be
+ * started, so a forced update there gives the same frame. Y forces the update
+ * at the idle point again (still never into a running frame).
+ */
+static bool rawrd_force_upd;
+module_param(rawrd_force_upd, bool, 0644);
+MODULE_PARM_DESC(rawrd_force_upd,
+		 "Force the shadow update for readback params applied between frames (default N: latched at the next frame start)");
+
 /* The RKISP2_LDCH_F_* flags of one ldch_mode. */
 static u32 rkisp2_ldch_mode_flags(u32 mode)
 {
@@ -3894,8 +3912,14 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 
 	rkisp2_params_ldch_finish(params);
 
-	/* update shadow register immediately (unless an LDCH mode says not to) */
-	if (!rkisp2_params_ldch_skip_upd(params, ldch_was_on))
+	/*
+	 * Update the shadow registers immediately, unless the ISP is idle
+	 * between two readback frames (the next frame start latches them) or
+	 * an LDCH mode says not to.
+	 */
+	if (params->rdbk_latch)
+		params->rdbk_latched++;
+	else if (!rkisp2_params_ldch_skip_upd(params, ldch_was_on))
 		rkisp2_params_cfg_upd(params);
 
 	if (prio == RKISP2_PARAMS_CONFIG_PRIO_NONE)
@@ -3943,7 +3967,12 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 	}
 }
 
-void rkisp2_params_isr(struct rkisp2_params *params)
+/*
+ * Frame end: apply the next params buffer. @idle: called at the readback
+ * idle point, no frame in flight (rkisp2_dmarx_isp_frame_end()); otherwise
+ * at the ISP FRAME of a stream without readback.
+ */
+void rkisp2_params_isr(struct rkisp2_params *params, bool idle)
 {
 	struct rkisp2_params_buffer *buf;
 	u32 fst;
@@ -3965,7 +3994,14 @@ void rkisp2_params_isr(struct rkisp2_params *params)
 	if (!buf)
 		return;
 
+	/*
+	 * The LDCH experiment keeps the forced update: the ldch_mode policies
+	 * are defined against it (and LDCH is refused without it).
+	 */
+	params->rdbk_latch = idle && !READ_ONCE(rawrd_force_upd) &&
+			     !ldch_experimental;
 	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_NONE);
+	params->rdbk_latch = false;
 }
 
 /*

@@ -535,6 +535,10 @@ struct rkisp2_ldch_exp {
  *				AF's AE window and RAWAE3 blocks are ignored
  *				(vendor afaemode_en); cleared at stream start
  * @apply_seq:			incremented once per rkisp2_params_configure()
+ * @rdbk_latch:			the application in progress is at the readback
+ *				idle point and leaves the shadow update to the
+ *				next frame start (rkisp2_params_isr())
+ * @rdbk_latched:		applications left to the frame-start latch
  * @cac:			CAC mesh buffers
  * @ldch:			LDCH mesh buffers
  * @ldch_exp:			LDCH experiment mode state (ldch_mode)
@@ -579,6 +583,8 @@ struct rkisp2_params {
 	bool hdrmge_logged;
 
 	u32 apply_seq;
+	bool rdbk_latch;
+	unsigned long rdbk_latched;
 	struct rkisp2_params_mesh cac;
 	struct rkisp2_params_mesh ldch;
 	struct rkisp2_bay3d bay3d;
@@ -944,7 +950,7 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
 void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
-void rkisp2_params_isr(struct rkisp2_params *params);
+void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
 
 /* register/unregisters functions of the entities */
