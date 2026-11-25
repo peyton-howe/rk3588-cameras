@@ -245,7 +245,6 @@ struct rkisp2_dmarx_fmt {
 
 struct rkisp2_rawrd_cfg {
 	const char *name;
-	u32 ready_mask;
 	u32 base_reg;
 	u32 length_reg;
 	u32 enable_mask;
@@ -257,6 +256,7 @@ struct rkisp2_dmarx_chan {
 	struct rkisp2_vdev_node vnode;
 	spinlock_t buf_lock;
 	struct list_head buf_queue;
+	unsigned int queued;	/* buffers in buf_queue */
 	struct rkisp2_buffer *curr_buf;
 	const struct rkisp2_dmarx_fmt *fmts;
 	unsigned int fmt_cnt;
@@ -648,6 +648,9 @@ struct rkisp2_debug {
 	unsigned long stop_timeout[2];
 	unsigned long frame_drop[2];
 	unsigned long complete_frames;
+	unsigned long rawrd_frameloss;
+	unsigned long rawrd_kick_isr;
+	unsigned long rawrd_kick_idle;
 	unsigned long stats3a_hist_ch0_count;
 	unsigned long stats3a_hist_ch1_count;
 	unsigned long stats3a_hist_ch2_count;
