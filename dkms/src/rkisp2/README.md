@@ -95,7 +95,7 @@ For a guarded board test only:
     sudo reboot
     cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 16
 
-## Readback (`rawrd_queue_max`, `rawrd_force_upd`)
+## Readback (`rawrd_queue_max`, `rawrd_force_upd`, `rawrd_timeout_ms`)
 
 libcamera feeds the ISP from memory: rkcif writes each raw frame, libcamera
 queues it into `rkisp2_rawrd0`, and the ISP reads it back. As in vendor's
@@ -131,9 +131,27 @@ debugfs (`/sys/kernel/debug/<isp>/`):
 | `rawrd_kick_isr` | reads started at a frame end (a buffer was waiting: backlog) |
 | `rawrd_kick_idle` | reads started with the ISP idle (`buf_queue`, stream start) |
 | `params_latched` | params applications left to the frame-start latch |
+| `rawrd_watchdog` | watchdog actions (below) |
+
+**Watchdog (`rawrd_timeout_ms`, 0644, default 1000, 0 = off).** A frame
+still in flight that long after its read started is given up, on the
+driver's own workqueue (`<isp>-rdbk`). A read takes one frame of ISP time
+(~18 ms at 4608x2592), and the watchdog only runs while one is in flight
+and an output path streams.
+
+- If the frame's ISP FRAME came and an MI frame end did not, the frame is
+  completed as usual: "readback: frame ends ... frame completed".
+- Otherwise its raw buffer is returned unread and the next waiting one is
+  read. The same buffer is never read again, and no params are applied:
+  "readback: no frame end ... frame dropped, next read started".
+  libcamera misses at most that frame's sequence.
+- If the next frame does not end either, reads stop and every raw buffer
+  is returned at once until the stream restarts:
+  "readback: again no frame end ... reads stopped, restart the stream"
+  (KERN_ERR). A later ISP frame end resumes them.
 
 The stream-stop and storm dumps end their MI line with
-`readback busy V_START ends ... of ... frameloss ...`.
+`readback busy V_START ends ... of ... frameloss ... watchdog ... stalled ...`.
 
 ## ISP interrupts
 

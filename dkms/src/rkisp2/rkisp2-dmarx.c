@@ -303,6 +303,18 @@ MODULE_PARM_DESC(rawrd_queue_max,
 		 "Raw buffers that may wait for the ISP; above it the oldest is returned unread and counted in rawrd_frameloss (default 1, 0 = no limit)");
 
 /*
+ * Readback watchdog: a frame still in flight this long after its read
+ * started is given up (rkisp2_rdbk_watchdog()). A read takes one frame of
+ * ISP time, ~18 ms at 4608x2592 and under 60 ms even at the lowest ISP
+ * clock vendor sets, whatever the sensor frame rate: the watchdog only runs
+ * while a read is in flight.
+ */
+static unsigned int rawrd_timeout_ms = 1000;
+module_param(rawrd_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(rawrd_timeout_ms,
+		 "Readback watchdog: give up a raw frame not ended this many ms after its read started (default 1000, 0 = off)");
+
+/*
  * The frame ends a read waits for: the ISP FRAME, and the MI frame end of
  * each output path that writes the frame (streaming and not stopping).
  * Vendor reads MI_CTRL_SHD for the paths (rkisp_check_mi_ends_mask()); the
@@ -346,7 +358,7 @@ static bool rkisp2_rdbk_kick(struct rkisp2_device *rkisp2)
 	unsigned int i;
 
 	lockdep_assert_held(&dmarx->lock);
-	if (dmarx->busy)
+	if (dmarx->busy || dmarx->stalled)
 		return false;
 
 	for (i = 0; i < dmarx->num_chans; i++) {
@@ -376,6 +388,10 @@ static bool rkisp2_rdbk_kick(struct rkisp2_device *rkisp2)
 	dmarx->vstart = false;
 	dmarx->ends = 0;
 	dmarx->ends_mask = rkisp2_rdbk_ends_mask(rkisp2);
+	dmarx->kick_jiffies = jiffies;
+	if (READ_ONCE(rawrd_timeout_ms))
+		mod_delayed_work(dmarx->wq, &dmarx->watchdog,
+				 msecs_to_jiffies(READ_ONCE(rawrd_timeout_ms)));
 	return true;
 }
 
@@ -417,6 +433,7 @@ static void rkisp2_rdbk_retire(struct rkisp2_device *rkisp2,
 static void rkisp2_rdbk_done(struct rkisp2_device *rkisp2)
 {
 	rkisp2_rdbk_retire(rkisp2, VB2_BUF_STATE_DONE);
+	rkisp2->dmarx.wd_retried = false;
 	rkisp2_params_isr(&rkisp2->params, true);
 	if (rkisp2_rdbk_kick(rkisp2))
 		rkisp2->debug.rawrd_kick_isr++;
@@ -458,6 +475,137 @@ static void rkisp2_rdbk_trim(struct rkisp2_device *rkisp2,
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
 	spin_unlock(&chan->buf_lock);
+}
+
+/* Return every waiting raw buffer unread (dmarx->lock held). */
+static void rkisp2_rdbk_flush(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	struct rkisp2_buffer *buf;
+	unsigned int i;
+
+	for (i = 0; i < dmarx->num_chans; i++) {
+		struct rkisp2_dmarx_chan *chan = &dmarx->chan[i];
+
+		spin_lock(&chan->buf_lock);
+		while (!list_empty(&chan->buf_queue)) {
+			buf = list_first_entry(&chan->buf_queue,
+					       struct rkisp2_buffer, queue);
+			list_del(&buf->queue);
+			chan->queued--;
+			rkisp2->debug.rawrd_frameloss++;
+			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		}
+		spin_unlock(&chan->buf_lock);
+	}
+}
+
+/* Whether an output path streams: outside stream start and stop. */
+static bool rkisp2_rdbk_capturing(struct rkisp2_device *rkisp2)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rkisp2->capture_devs); i++)
+		if (READ_ONCE(rkisp2->capture_devs[i].is_streaming))
+			return true;
+	return false;
+}
+
+/*
+ * Readback watchdog, on the driver's own ordered workqueue: the frame in
+ * flight has not ended rawrd_timeout_ms after its read started.
+ *
+ * - Its ISP FRAME came, an MI frame end did not (a path stopped, a lost
+ *   interrupt): the frame was processed; complete it as usual.
+ * - Otherwise the ISP did not end it (or never started it). Return its raw
+ *   buffer unread and start the next waiting one, never the same buffer
+ *   again, without params: the ISP may still be inside the frame, so they
+ *   stay queued for the next frame end. That frame's V_START, if it came,
+ *   was its only effect on the sequence: libcamera misses one sequence.
+ *   If the next frame does not end either, give up: no more reads, and
+ *   every raw buffer is returned at once, until the stream restarts or the
+ *   ISP ends a frame again.
+ *
+ * Nothing here touches the ISP's interrupts or shadow update.
+ */
+static void rkisp2_rdbk_watchdog(struct work_struct *work)
+{
+	struct rkisp2_dmarx *dmarx = container_of(to_delayed_work(work),
+						  struct rkisp2_dmarx, watchdog);
+	struct rkisp2_device *rkisp2 = container_of(dmarx, struct rkisp2_device,
+						    dmarx);
+	unsigned int ms = READ_ONCE(rawrd_timeout_ms);
+	unsigned long flags, due;
+	u32 ends, mask;
+	bool vstart;
+
+	spin_lock_irqsave(&dmarx->lock, flags);
+	if (!dmarx->busy || !ms)
+		goto out;
+	due = dmarx->kick_jiffies + msecs_to_jiffies(ms);
+	if (time_before(jiffies, due)) {
+		mod_delayed_work(dmarx->wq, &dmarx->watchdog, due - jiffies);
+		goto out;
+	}
+	if (!rkisp2_rdbk_capturing(rkisp2)) {
+		/* stream start or stop: no output path to end the frame yet */
+		dmarx->kick_jiffies = jiffies;
+		mod_delayed_work(dmarx->wq, &dmarx->watchdog,
+				 msecs_to_jiffies(ms));
+		goto out;
+	}
+
+	rkisp2->debug.rawrd_watchdog++;
+	ends = dmarx->ends;
+	mask = dmarx->ends_mask;
+	vstart = dmarx->vstart;
+	if (ends & RKISP2_RDBK_ISP_FRAME) {
+		dev_warn(rkisp2->dev,
+			 "readback: frame ends 0x%08x of 0x%08x %u ms after the read started: frame completed\n",
+			 ends, mask, ms);
+		rkisp2_rdbk_done(rkisp2);
+		goto out;
+	}
+
+	rkisp2_rdbk_retire(rkisp2, VB2_BUF_STATE_ERROR);
+	if (dmarx->wd_retried) {
+		dmarx->stalled = true;
+		rkisp2_rdbk_flush(rkisp2);
+		dev_err(rkisp2->dev,
+			"readback: again no frame end %u ms after the read started (V_START %s, ends 0x%08x of 0x%08x): reads stopped, restart the stream\n",
+			ms, vstart ? "seen" : "not seen", ends, mask);
+		goto out;
+	}
+	dmarx->wd_retried = true;
+	dev_warn(rkisp2->dev,
+		 "readback: no frame end %u ms after the read started (V_START %s, ends 0x%08x of 0x%08x): frame dropped, next read started\n",
+		 ms, vstart ? "seen" : "not seen", ends, mask);
+	rkisp2_rdbk_kick(rkisp2);
+out:
+	spin_unlock_irqrestore(&dmarx->lock, flags);
+}
+
+/* The readback lock and watchdog (rkisp2_dmarx_register()). */
+static int rkisp2_rdbk_init(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+
+	spin_lock_init(&dmarx->lock);
+	INIT_DELAYED_WORK(&dmarx->watchdog, rkisp2_rdbk_watchdog);
+	dmarx->wq = alloc_ordered_workqueue("%s-rdbk", WQ_HIGHPRI,
+					    dev_name(rkisp2->dev));
+	return dmarx->wq ? 0 : -ENOMEM;
+}
+
+static void rkisp2_rdbk_cleanup(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+
+	if (!dmarx->wq)
+		return;
+	cancel_delayed_work_sync(&dmarx->watchdog);
+	destroy_workqueue(dmarx->wq);
+	dmarx->wq = NULL;
 }
 
 /*
@@ -503,10 +651,18 @@ bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2)
 
 	spin_lock(&dmarx->lock);
 	rdbk = rkisp2_rdbk_streaming(dmarx);
-	if (dmarx->busy)
+	if (dmarx->busy) {
 		rkisp2_rdbk_ended(rkisp2, RKISP2_RDBK_ISP_FRAME);
-	else if (rdbk)
+	} else if (rdbk) {
+		if (dmarx->stalled) {
+			/* a frame the watchdog gave up has ended after all */
+			dmarx->stalled = false;
+			dmarx->wd_retried = false;
+			dev_info_ratelimited(rkisp2->dev,
+					     "readback: the ISP ended a frame, reads resume\n");
+		}
 		rkisp2_params_isr(&rkisp2->params, true);
+	}
 	spin_unlock(&dmarx->lock);
 	return rdbk;
 }
@@ -602,7 +758,9 @@ static void rkisp2_rawrd_buf_queue(struct vb2_buffer *vb)
 	spin_unlock(&chan->buf_lock);
 
 	if (chan->streaming) {
-		if (rkisp2_rdbk_kick(rkisp2))
+		if (dmarx->stalled)
+			rkisp2_rdbk_flush(rkisp2);
+		else if (rkisp2_rdbk_kick(rkisp2))
 			rkisp2->debug.rawrd_kick_idle++;
 		else
 			rkisp2_rdbk_trim(rkisp2, chan);
@@ -617,12 +775,21 @@ static void rkisp2_rawrd_stop_streaming(struct vb2_queue *queue)
 	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
 	struct media_entity *entity = &chan->vnode.vdev.entity;
 
+	bool last;
+
 	mutex_lock(&rkisp2->stream_lock);
 	spin_lock_irq(&dmarx->lock);
 	chan->streaming = false;
-	if (!rkisp2_rdbk_streaming(dmarx))
+	last = !rkisp2_rdbk_streaming(dmarx);
+	if (last) {
 		dmarx->busy = false;
+		dmarx->stalled = false;
+		dmarx->wd_retried = false;
+	}
 	spin_unlock_irq(&dmarx->lock);
+	/* the watchdog never takes stream_lock */
+	if (last)
+		cancel_delayed_work_sync(&dmarx->watchdog);
 	rkisp2_rawrd_return_all_buffers(chan, VB2_BUF_STATE_ERROR);
 
 	/*
@@ -667,8 +834,11 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 
 	/* The first read: the ISP is idle, as no other channel streams. */
 	spin_lock_irq(&dmarx->lock);
-	if (!rkisp2_rdbk_streaming(dmarx))
+	if (!rkisp2_rdbk_streaming(dmarx)) {
 		dmarx->busy = false;
+		dmarx->stalled = false;
+		dmarx->wd_retried = false;
+	}
 	chan->streaming = true;
 	if (rkisp2_rdbk_kick(rkisp2))
 		rkisp2->debug.rawrd_kick_idle++;
@@ -882,7 +1052,11 @@ int rkisp2_dmarx_register(struct rkisp2_device *rkisp2)
 	int ret;
 
 	dmarx->num_chans = RKISP2_RAWRD_MAX;
-	spin_lock_init(&dmarx->lock);
+	ret = rkisp2_rdbk_init(rkisp2);
+	if (ret) {
+		dmarx->num_chans = 0;
+		return ret;
+	}
 
 	for (i = 0; i < dmarx->num_chans; i++) {
 		struct rkisp2_dmarx_chan *chan = &dmarx->chan[i];
@@ -910,6 +1084,7 @@ err_cleanup:
 		rkisp2_rawrd_media_cleanup(chan);
 	}
 	dmarx->num_chans = 0;
+	rkisp2_rdbk_cleanup(rkisp2);
 	return ret;
 }
 
@@ -922,4 +1097,5 @@ void rkisp2_dmarx_unregister(struct rkisp2_device *rkisp2)
 		rkisp2_rawrd_media_cleanup(&dmarx->chan[i]);
 
 	dmarx->num_chans = 0;
+	rkisp2_rdbk_cleanup(rkisp2);
 }

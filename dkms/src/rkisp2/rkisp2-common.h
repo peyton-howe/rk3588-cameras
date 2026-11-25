@@ -17,6 +17,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/media/rockchip/rkisp2-config.h>
 #include <media/media-device.h>
 #include <media/media-entity.h>
@@ -285,6 +286,13 @@ struct rkisp2_dmarx_chan {
  * @ends:	frame ends of the frame in flight handled so far: the MI frame
  *		end bits (RKISP2_CIF_MI_FRAME()) and RKISP2_RDBK_ISP_FRAME
  * @ends_mask:	the frame ends the frame in flight waits for
+ * @stalled:	the watchdog gave up: no read starts until the stream restarts
+ *		or the ISP ends a frame again
+ * @wd_retried:	the watchdog dropped a frame and started the next read, and
+ *		no frame has ended since
+ * @kick_jiffies: when the read in flight was started
+ * @wq:		the watchdog's own ordered workqueue
+ * @watchdog:	the readback watchdog (rkisp2_rdbk_watchdog())
  */
 struct rkisp2_dmarx {
 	struct rkisp2_dmarx_chan chan[RKISP2_RAWRD_MAX];
@@ -294,6 +302,11 @@ struct rkisp2_dmarx {
 	bool vstart;
 	u32 ends;
 	u32 ends_mask;
+	bool stalled;
+	bool wd_retried;
+	unsigned long kick_jiffies;
+	struct workqueue_struct *wq;
+	struct delayed_work watchdog;
 };
 
 /*
@@ -657,6 +670,7 @@ struct rkisp2_debug {
 	unsigned long rawrd_frameloss;
 	unsigned long rawrd_kick_isr;
 	unsigned long rawrd_kick_idle;
+	unsigned long rawrd_watchdog;
 	unsigned long stats3a_hist_ch0_count;
 	unsigned long stats3a_hist_ch1_count;
 	unsigned long stats3a_hist_ch2_count;
