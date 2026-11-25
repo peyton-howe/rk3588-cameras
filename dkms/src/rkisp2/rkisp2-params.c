@@ -3222,14 +3222,15 @@ module_param(ldch_experimental, bool, 0444);
  * Bayer 3DNR keeps an IIR, a current and a downscaled frame per core
  * (rkisp2_bay3d_sizes()): 5.7 MiB at 1536x864, 12.9 MiB at 2304x1296,
  * 51.6 MiB at 4608x2592. An enable that needs more than this is rejected.
- * The default admits the largest size proven on the board, 1536x864: at
- * 2304x1296 the stream stopped within five frames, at 60 fps as at 200,
- * and took the board with it (README.md). Raise it only for a test.
+ * The default admits the largest size proven on the board, 2304x1296: it
+ * ran 600/600 frames at 60 and at 90 fps; at 120 fps the ISP fell behind
+ * the sensor and stopped after four frames, the readback overload that
+ * now drops frames instead (README.md). Full resolution is untested.
  */
-static unsigned int bay3d_max_mib = 6;
+static unsigned int bay3d_max_mib = 16;
 module_param(bay3d_max_mib, uint, 0444);
 MODULE_PARM_DESC(bay3d_max_mib,
-		 "Largest Bayer 3DNR allocation in MiB (default 6: up to 1536x864; 2304x1296 needs 13 and stalled the ISP)");
+		 "Largest Bayer 3DNR allocation in MiB (default 16: up to 2304x1296; 4608x2592 needs 52)");
 MODULE_PARM_DESC(ldch_experimental,
 		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
 

@@ -77,23 +77,39 @@ eight frame ends while LDCH was on.
 
 Bayer 3DNR allocates an IIR, a current and a downscaled frame per ISP core
 at the first enabled 3DNR block of a stream. The read-only module parameter
-`bay3d_max_mib` caps that allocation; the default, 6 MiB, admits the
-largest sink proven on the board, 1536x864 (5.7 MiB). 2304x1296 needs
-12.9 MiB: with 3DNR on it stopped the stream at frame 4-5, at 60 fps as at
-200, followed by an interrupt storm that needed a power cycle (no other
-change in the BAY3D programming between the two sizes has been found).
+`bay3d_max_mib` caps that allocation; the default, 16 MiB, admits the
+largest sink proven on the board, 2304x1296 (12.9 MiB; 1536x864 needs
+5.7 MiB). 4608x2592 needs 51.6 MiB and has not been run with 3DNR.
+
+Measured at 2304x1296 with 3DNR on (IMX708, 1920x1080 UYVY out, exposure
+locked, 600 frames, `bay3d_max_mib=16`, before the readback serialization
+below):
+
+| fps | ISP input | result |
+| --- | --- | --- |
+| 60 | 179 MP/s | 600/600, 60.0 fps steady |
+| 90 | 269 MP/s | 600/600, 90.0 fps steady |
+| 120 | 358 MP/s | ISP stopped after 4 frames, no interrupt storm; a plain `cam` run recovered |
+
+The 120 fps stop was the readback overload: 3DNR's extra memory traffic
+makes the ISP slower than the sensor. With the readback serialization the
+ISP should drop frames there instead (`rawrd_frameloss`), at a delivered
+rate below 120 fps. That is not yet measured on the board. Earlier, before
+the interrupt fixes, 2304x1296 at 200 fps stopped and was followed by an
+interrupt storm.
+
 Over the cap an enabled 3DNR block is rejected at QBUF (`-EINVAL`), or
 ignored when it was queued before stream start, with one ratelimited
 warning:
 
-    Bayer 3DNR for 2304x1296 needs 13530240 bytes, over the bay3d_max_mib=6 MiB cap: rejected (...)
+    Bayer 3DNR for 4608x2592 needs 54120960 bytes, over the bay3d_max_mib=16 MiB cap: rejected (...)
 
-For a guarded board test only:
+To try full resolution:
 
-    echo "options rockchip_isp2 bay3d_max_mib=16" | sudo tee /etc/modprobe.d/rkisp2-bay3d.conf
+    echo "options rockchip_isp2 bay3d_max_mib=64" | sudo tee /etc/modprobe.d/rkisp2-bay3d.conf
     # if rockchip-isp2 is in the initramfs: sudo update-initramfs -u
     sudo reboot
-    cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 16
+    cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 64
 
 ## Readback (`rawrd_queue_max`, `rawrd_force_upd`, `rawrd_timeout_ms`)
 
