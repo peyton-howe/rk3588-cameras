@@ -3206,12 +3206,15 @@ static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
  * LDCH_STS reports MAP_ERR (bit 29) and no further frame ends arrive until
  * the stream stops (board phase4a2, phase4b and phase4c, with and without
  * the pre-read guard, with one mesh and with two). The mesh, its sizes and
- * the registers match vendor and rkaiq; the remaining difference is that
- * this driver forces a shadow update for every params buffer, which
- * vendor's single-sensor path never does while streaming. Until that is
- * resolved an enabled LDCH block is rejected at QBUF, so userspace cannot
- * stall the camera. ldch_experimental=1 (load time only) lets it through
- * for board tests. See docs/isp30-params-handoff.md.
+ * the registers match vendor and rkaiq; the remaining difference was that
+ * this driver forced a shadow update for every params buffer, which
+ * vendor's single-sensor path never does while streaming. Readback streams
+ * no longer do (rkisp2_params_isr()), except with ldch_experimental=1, whose
+ * ldch_mode policies were measured with the forced update; whether LDCH
+ * works without it is untested. Until then an enabled LDCH block is
+ * rejected at QBUF, so userspace cannot stall the camera.
+ * ldch_experimental=1 (load time only) lets it through for board tests.
+ * See docs/isp30-params-handoff.md.
  */
 static bool ldch_experimental;
 module_param(ldch_experimental, bool, 0444);
