@@ -164,11 +164,13 @@ struct rkisp2_info {
  * @sink_fmt:			input format
  * @frame_sequence:		used to synchronize frame_id between video devices.
  * @dphy_errctrl_disabled:	flag to re-enable DPHY errctrl interrupt after error
+ * @ctrls:			read-only capability controls (RKISP2_CID_*)
  */
 struct rkisp2_isp {
 	struct v4l2_subdev sd;
 	struct rkisp2_device *rkisp2;
 	struct media_pad pads[RKISP2_ISP_PAD_MAX];
+	struct v4l2_ctrl_handler ctrls;
 	const struct rkisp2_mbus_info *sink_fmt;
 	__u32 frame_sequence;
 	bool dphy_errctrl_disabled;
@@ -988,6 +990,7 @@ int rkisp2_params_bay3d_start(struct rkisp2_params *params,
 			      const struct v4l2_mbus_framefmt *sink_frm,
 			      bool bayer);
 void rkisp2_params_bay3d_stop(struct rkisp2_params *params);
+unsigned int rkisp2_params_bay3d_max_mib(void);
 
 void rkisp2_resizer_configure(struct rkisp2_resizer *rsz,
 			      struct v4l2_rect *crop);

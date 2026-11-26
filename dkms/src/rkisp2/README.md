@@ -109,6 +109,28 @@ To try full resolution:
     sudo reboot
     cat /sys/module/rockchip_isp2/parameters/bay3d_max_mib   # 64
 
+## Unite mode and the 3DNR cap as controls (`rkisp2_isp`)
+
+The ISP subdevice has two read-only controls, defined and documented in
+`uapi/linux/media/rockchip/rkisp2-config.h`, so that userspace (libcamera)
+can learn the hardware setup before streaming without root:
+
+| control | ID | value |
+| --- | --- | --- |
+| `RKISP2_CID_ISP_CORES` "ISP Cores" | `0x00982801` | 1, or 2 in dual-ISP (unite) mode |
+| `RKISP2_CID_BAY3D_MAX_MIB` "Bayer 3DNR Memory Cap (MiB)" | `0x00982802` | `bay3d_max_mib` |
+
+Unite mode is the `unite` overlay parameter (DT compatible
+`rockchip,rk3588-isp-unite`). It is still one media device with one
+`rkisp2_isp` entity, so the media graph alone does not show it. With two
+cores the pixel throughput doubles, and 3DNR needs a set of buffers per core
+(the header has the size formula). Both values are fixed at probe and load
+time.
+
+    v4l2-ctl -d /dev/v4l-subdev0 --list-ctrls
+    # isp_cores 0x00982801 (int) : min=1 max=2 step=1 default=2 value=2 flags=read-only
+    # bayer_3dnr_memory_cap_mib 0x00982802 (int) : min=0 max=2147483647 step=1 default=16 value=16 flags=read-only
+
 ## Readback (`rawrd_queue_max`, `rawrd_force_upd`, `rawrd_timeout_ms`)
 
 libcamera feeds the ISP from memory: rkcif writes each raw frame, libcamera

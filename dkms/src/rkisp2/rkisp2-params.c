@@ -3232,6 +3232,12 @@ MODULE_PARM_DESC(bay3d_max_mib,
 MODULE_PARM_DESC(ldch_experimental,
 		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
 
+/* The cap, for the read-only RKISP2_CID_BAY3D_MAX_MIB control. */
+unsigned int rkisp2_params_bay3d_max_mib(void)
+{
+	return bay3d_max_mib;
+}
+
 /*
  * Board experiments on the LDCH stall: how an LDCH block is programmed and
  * latched (rkisp2_ldch_mode_flags(), README.md). Writable at runtime, read

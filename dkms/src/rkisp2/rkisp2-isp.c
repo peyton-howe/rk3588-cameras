@@ -832,6 +832,9 @@ out_unlock:
 static int rkisp2_isp_subs_evt(struct v4l2_subdev *sd, struct v4l2_fh *fh,
 			       struct v4l2_event_subscription *sub)
 {
+	if (sub->type == V4L2_EVENT_CTRL)
+		return v4l2_ctrl_subdev_subscribe_event(sd, fh, sub);
+
 	if (sub->type != V4L2_EVENT_FRAME_SYNC)
 		return -EINVAL;
 
@@ -866,6 +869,51 @@ static const struct v4l2_subdev_internal_ops rkisp2_isp_internal_ops = {
 	.init_state = rkisp2_isp_init_state,
 };
 
+/*
+ * Read-only capability controls, for userspace to read before streaming
+ * (see the uAPI header): the number of ISP cores this device drives, 2 in
+ * dual-ISP ("unite") mode, and the Bayer 3DNR memory cap. Both are fixed for
+ * the life of the device. They have no ops: nothing can set them.
+ */
+static int rkisp2_isp_ctrls_init(struct rkisp2_isp *isp)
+{
+	struct v4l2_ctrl_handler *hdl = &isp->ctrls;
+	struct v4l2_ctrl_config cores = {
+		.id = RKISP2_CID_ISP_CORES,
+		.name = "ISP Cores",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min = 1,
+		.max = 2,
+		.step = 1,
+		.def = rkisp2_num_cores(isp->rkisp2),
+		.flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+	struct v4l2_ctrl_config bay3d = {
+		.id = RKISP2_CID_BAY3D_MAX_MIB,
+		.name = "Bayer 3DNR Memory Cap (MiB)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min = 0,
+		.max = S32_MAX,
+		.step = 1,
+		.def = min_t(unsigned int, rkisp2_params_bay3d_max_mib(),
+			     S32_MAX),
+		.flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+	int ret;
+
+	v4l2_ctrl_handler_init(hdl, 2);
+	v4l2_ctrl_new_custom(hdl, &cores, NULL);
+	v4l2_ctrl_new_custom(hdl, &bay3d, NULL);
+	ret = hdl->error;
+	if (ret) {
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+
+	isp->sd.ctrl_handler = hdl;
+	return 0;
+}
+
 int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 {
 	struct rkisp2_isp *isp = &rkisp2->isp;
@@ -896,9 +944,13 @@ int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 	if (ret)
 		goto err_entity_cleanup;
 
+	ret = rkisp2_isp_ctrls_init(isp);
+	if (ret)
+		goto err_entity_cleanup;
+
 	ret = v4l2_subdev_init_finalize(sd);
 	if (ret)
-		goto err_subdev_cleanup;
+		goto err_ctrls_free;
 
 	ret = v4l2_device_register_subdev(&rkisp2->v4l2_dev, sd);
 	if (ret) {
@@ -910,6 +962,9 @@ int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 
 err_subdev_cleanup:
 	v4l2_subdev_cleanup(sd);
+err_ctrls_free:
+	sd->ctrl_handler = NULL;
+	v4l2_ctrl_handler_free(&isp->ctrls);
 err_entity_cleanup:
 	media_entity_cleanup(&sd->entity);
 	isp->sd.v4l2_dev = NULL;
@@ -925,6 +980,8 @@ void rkisp2_isp_unregister(struct rkisp2_device *rkisp2)
 
 	v4l2_device_unregister_subdev(&isp->sd);
 	v4l2_subdev_cleanup(&isp->sd);
+	isp->sd.ctrl_handler = NULL;
+	v4l2_ctrl_handler_free(&isp->ctrls);
 	media_entity_cleanup(&isp->sd.entity);
 }
 

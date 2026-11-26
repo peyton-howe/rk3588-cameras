@@ -2620,4 +2620,66 @@ struct rkisp2_params_hdrmge {
 	sizeof(struct rkisp2_params_bay3d)			+\
 	sizeof(struct rkisp2_params_hdrmge))
 
+/*
+ * Read-only capability controls on the ISP subdevice (rkisp2_isp)
+ *
+ * Both are fixed for the life of the device and can be read with
+ * VIDIOC_G_EXT_CTRLS (or VIDIOC_QUERY_EXT_CTRL, whose default is the value) on
+ * the ISP's v4l-subdev node before any format is set or stream started. A
+ * kernel without them returns -EINVAL for the IDs: userspace then assumes one
+ * core and reads the 3DNR cap from the module parameter, if at all.
+ *
+ * The IDs are not reserved in linux/v4l2-controls.h. Control IDs are per
+ * device, and the ISP subdevice has no other controls, so the base only has
+ * to stay inside the user class.
+ */
+#define RKISP2_CID_BASE			(V4L2_CID_USER_BASE + 0x1f00)
+
+/*
+ * RKISP2_CID_ISP_CORES: the number of ISP cores this device drives, 1 or 2.
+ *
+ * 2 means dual-ISP ("unite") mode (DT compatible "rockchip,rk3588-isp-unite"):
+ * one media device and one rkisp2_isp entity drive both RK3588 ISP cores, and
+ * every frame is cut in two columns (the second core does not appear in the
+ * media graph). In that mode:
+ *
+ * - The pixel throughput is twice that of one core.
+ * - The main path output must be the sink size (no scaling, no horizontal
+ *   crop).
+ * - LDCH blocks are rejected.
+ * - Measurement windows, grids and the YNR radial center are given in full
+ *   frame coordinates; the driver splits them per core and merges the stats.
+ * - Bayer 3DNR needs one set of buffers per core (see below).
+ *
+ * Core c takes in core_w(c) columns of a sink that is w wide:
+ *
+ *	split     = ALIGN(w / 2, 16)
+ *	core_w(0) = split + 128
+ *	core_w(1) = w - split + 128
+ *
+ * and core_w(0) = w with one core.
+ */
+#define RKISP2_CID_ISP_CORES		(RKISP2_CID_BASE + 0x01)
+
+/*
+ * RKISP2_CID_BAY3D_MAX_MIB: the Bayer 3DNR memory cap in MiB (the
+ * bay3d_max_mib module parameter, set at load time).
+ *
+ * The first enabled RKISP2_PARAMS_BLOCK_BAY3D block of a stream allocates,
+ * for a w x h sink and n = RKISP2_CID_ISP_CORES cores (all cores get the
+ * sizes of core 0):
+ *
+ *	cw    = ALIGN(core_w(0), 16)
+ *	ch    = ALIGN(h, 16)
+ *	iir   = ALIGN((cw + cw / 8) * ch * 2, 16)
+ *	ds    = 2 * ALIGN(cw * ch / 64, 16)
+ *	total = n * (2 * iir + ds) bytes
+ *
+ * If total > (cap << 20) the block is rejected at VIDIOC_QBUF with -EINVAL
+ * (or ignored, with a warning, when it was queued before stream start).
+ * Userspace that queues params while streaming should leave 3DNR off when
+ * total is over the cap, or every params buffer carrying it fails.
+ */
+#define RKISP2_CID_BAY3D_MAX_MIB	(RKISP2_CID_BASE + 0x02)
+
 #endif /* _UAPI_RKISP2_CONFIG_H */
