@@ -44,11 +44,24 @@ agc-info.txt) for reference only; they are not put in any yaml. Route gains
 are total gains (GainDot x IspDGainDot); ISO appears nowhere in ae_calib, so
 the ISO = gain x 50 mapping above is not involved.
 
+--tone (stage 7) instead reads adrc_calib_V2 (DRC v11), adehaze_calib_v30
+(dehaze v11_duo) and lut3d_calib (3DLUT v1) and writes the Drc, Dehaze and
+Lut3d snippets as register values: drc.yaml (IQ: enable false), drc-on.yaml
+(opt-in, DrcGain = --drc-gain, default 2.0), dehaze.yaml (IQ switches: the
+module on as a pass-through), dehaze-on.yaml (opt-in, dcEn 1),
+lut3d-identity.yaml (the default), lut3d-iq-look.yaml (opt-in, the ALut3D
+"Normal" table), lut3d-rbswap.yaml (validation only) and tone-info.txt.
+Every IQ table of the three is keyed by EnvLv; a row that is not flat is
+refused unless --envlv X gives rkaiq's interpolation point. An IQ without one
+of the three sections is refused. MLut3D is never imported.
+
 Usage:
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR [--full-kernels]
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --dump-fix 70,400,1131
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --ae [--max-again 16]
+  python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --tone [--drc-gain 2] [--envlv X]
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest [--ae]
+  python3 -I tools/rkaiq-iq-to-yaml.py --selftest --tone [--iq IQ.json --golden DIR]
 """
 
 import argparse
@@ -1043,6 +1056,546 @@ def ae_info(ae, max_again):
     return '\n'.join(L) + '\n'
 
 
+# ---------------------------------------------------------------------------
+# Tone (stage 7): adrc_calib_V2 (DRC v11), adehaze_calib_v30 (dehaze
+# v11_duo), lut3d_calib (3DLUT v1) -> Drc, Dehaze and Lut3d snippets
+# ---------------------------------------------------------------------------
+
+TONE_SECTIONS = ('adrc_calib_V2', 'adehaze_calib_v30', 'lut3d_calib')
+TONE_ALGO = {'drc': 'Drc', 'dehaze': 'Dehaze', 'lut3d': 'Lut3d'}
+TONE_BLOCK = {'drc': 'DRC (25)', 'dehaze': 'DHAZ (26)', 'lut3d': '3DLUT (27)'}
+
+# DRC v11 constants (algos/adrc/rk_aiq_types_adrc_algo_prvt.h)
+DRC_Y_NUM = 17
+DRC_GAIN_MIN, DRC_GAIN_MAX = 1.0, 8.0        # GAINMIN, DRCGAINMAX
+DRC_OFFSET_POW2 = 8                          # SW_DRC_OFFSET_POW2_FIX
+DRC_MOTION_SCL = 0                           # SW_DRC_MOTION_SCL_FIX
+DRC_BILAT_WT_OFF = 255                       # SW_DRC_BILAT_WT_OFF_FIX
+DRC_LOG_Q = 11                               # MFHDR_LOG_Q_BITS
+DRC_RAW_BIT = 12                             # ISP_RAW_BIT
+DRC_COMPRESS_Y_OFFSET = f32(0.0156)          # DRC_COMPRESS_Y_OFFSET
+DRC_VALIDBITS = (DRC_RAW_BIT << DRC_LOG_Q) - (DRC_OFFSET_POW2 << DRC_LOG_Q)
+DRC_DELTA_SCALEIN = (256 << DRC_LOG_Q) // DRC_VALIDBITS   # DELTA_SCALEIN_FIX = 64
+# CalibrateDrcGainYV11: luma[i] = (1 - i/16)^2, as rkaiq's literal table
+DRC_LUMA = [f32(v) for v in (1.0, 0.8789, 0.7656, 0.6602, 0.5625, 0.4727, 0.3906, 0.3164,
+                             0.2500, 0.1914, 0.1406, 0.0977, 0.0625, 0.0352, 0.0156, 0.0039,
+                             0.0)]
+DRC_LUMA2 = [f32(v) for v in (0, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192, 10240, 12288,
+                              14336, 16384, 18432, 20480, 22528, 24576)]
+# yaml key order = rkisp2_params_drc order; iir_weight is not stored (the IPA
+# ramps it over iirFrames, as AdrcGetTuningProcResV11 does).
+DRC_FIELDS = ('compres_scl', 'position', 'hpdetail_ratio', 'lpdetail_ratio', 'force_sgm_inv0',
+              'space_sgm_inv0', 'space_sgm_inv1', 'range_sgm_inv0', 'range_sgm_inv1',
+              'bilat_soft_thd', 'min_ogain', 'gain_y', 'compres_y', 'scale_y', 'offset_pow2',
+              'delta_scalein', 'bilat_wt_off', 'weipre_frame', 'weicur_pix', 'motion_scl',
+              'edge_scl', 'weig_bilat', 'weig_maxl', 'enable_soft_thd')
+
+# Dehaze v11_duo (algos/adehaze/rk_aiq_types_adehaze_algo_prvt.h)
+DHAZ_GAUS_H = [8, 4, 2]          # gaus_h0..2 = DEHAZE_GAUS_H4, _H1, _H0
+DHAZ_SIGMA_LUT_FALLBACK = 0x200  # GetDehazeLocalGainSettingV11Duo, sigma sum 0
+DHAZ_SIGMA_LUT_NUM = 17
+# yaml key order = rkisp2_params_dhaz order. Not stored: yblk_th (the IPA
+# computes it from yblkThRatio and the sink), sigma_idx ((i + 1) * 16),
+# soft_wr_en and the adp_*_wr / hist_wr write-back fields (softWriteBack).
+DHAZ_FIELDS = ('tmax_max', 'tmax_off', 'hist_min', 'hist_gratio', 'hist_scale', 'enhance_value',
+               'enhance_chroma', 'iir_wt_sigma', 'iir_tmax_sigma', 'cfg_wt', 'cfg_gratio',
+               'cfg_tmax', 'range_sima', 'dc_weitcur', 'bf_weight', 'enh_curve', 'sigma_lut',
+               'round_en', 'enhance_en', 'air_lc_en', 'hpara_en', 'hist_en', 'dc_en',
+               'yhist_th', 'dc_max_th', 'dc_min_th', 'wt_max', 'bright_max', 'bright_min',
+               'tmax_base', 'dark_th', 'air_max', 'air_min', 'hist_k', 'hist_th_off',
+               'iir_sigma', 'stab_fnum', 'iir_air_sigma', 'iir_pre_wet', 'cfg_air', 'cfg_alpha',
+               'space_sigma_pre', 'space_sigma_cur', 'gaus_h')
+
+LUT3D_GRID = 9
+LUT3D_N = LUT3D_GRID ** 3        # 729, index b * 81 + g * 9 + r
+LUT3D_MAX = (1023, 4095, 1023)   # r, g, b
+
+TONE_IGNORED = (
+    'adrc_calib_V2.DrcTuningPara.ByPassThr, Tolerance, damp (rkaiq recompute and damping;'
+    ' the tables are fixed here)',
+    'adrc_calib_V2.DrcTuningPara.OutPutLongFrame (0; HDR only)',
+    'adrc_calib_V2.DrcTuningPara.CompressSetting.Manual_curve (Mode is COMPRESS_AUTO)',
+    'adehaze_calib_v30.DehazeTuningPara.ByPassThr (rkaiq recompute threshold)',
+    'MDehazeStrth / MEnhanceStrth / MEnhanceChromeStrth (rkaiq uapi level steps, default level)',
+    'dehaze duo-ISP soft write-back (soft_wr_en, adp_*_wr, hist_wr): softWriteBack false',
+    'dehaze sigma_lut from YNR v3 sigma (8 x sigma): fixed to rkaiq\'s 0x200 fallback',
+    'lut3d_calib.MLut3D (all zeros, manual mode only; importing it gives a black frame)',
+    'lut3d_calib.common.mode/gain_tolerance/wbgain_tolerance, ALut3D.damp_en (one profile)',
+)
+
+
+def tone_scene(iq):
+    try:
+        sc = scene(iq)
+    except (KeyError, IndexError, TypeError):
+        sys.exit('--tone: IQ has no main_scene[0].sub_scene[0].scene_isp30')
+    for k in TONE_SECTIONS:
+        if k not in sc:
+            sys.exit('--tone: scene_isp30 has no %s' % k)
+    return sc
+
+
+def ClipValueV11Duo(posx, bit_int, bit_float):
+    """rk_aiq_adehaze_algo_v11_duo.cpp ClipValueV11Duo: (int)(posx * 2^float),
+    double multiply of a float, clamped to [0, 2^(int+float) - 1]."""
+    hi = (1 << (bit_int + bit_float)) - 1
+    return clip(ci(float(f32(posx)) * float(1 << bit_float)), 0, hi)
+
+
+def interp_ratio(xs, c):
+    """GetInterpRatioV11Duo / DrcGetInterpRatioV11 (float). Returns ratio, lo, hi."""
+    n = len(xs)
+    if c < xs[0]:
+        return 0.0, 0, 0
+    if c >= xs[n - 1]:
+        return 0.0, n - 1, n - 1
+    for i in range(n - 1):
+        if xs[i] <= c < xs[i + 1]:
+            return f32(fdiv(f32(c - xs[i]), f32(xs[i + 1] - xs[i]))), i, i + 1
+    return 0.0, 0, 0
+
+
+class EnvLv:
+    """EnvLv-keyed IQ rows. A flat row gives its value; a non-flat one needs
+    --envlv (rkaiq's interpolation at that point) and is refused otherwise."""
+
+    def __init__(self, envlv):
+        self.envlv = envlv
+        self.notes = []
+        self.nonflat = []
+
+    def pick(self, name, data, key):
+        xs = data.get('EnvLv', data.get('CtrlData'))
+        ys = data.get(key)
+        if not isinstance(xs, list) or not isinstance(ys, list) or not xs or len(xs) != len(ys):
+            sys.exit('--tone: %s.%s: missing or length differs from EnvLv' % (name, key))
+        xs = [f32(v) for v in xs]
+        ys = [f32(v) for v in ys]
+        if all(v == ys[0] for v in ys):
+            n = '%s.%s: flat over %d EnvLv points = %s' % (name, key, len(xs), gfmt(ys[0]))
+            if n not in self.notes:
+                self.notes.append(n)
+            return ys[0]
+        if self.envlv is None:
+            sys.exit('--tone: %s.%s is not flat over EnvLv (%s); give --envlv X'
+                     % (name, key, ', '.join(gfmt(v) for v in ys)))
+        r, lo, hi = interp_ratio(xs, f32(self.envlv))
+        v = f32(f32(r * f32(ys[hi] - ys[lo])) + ys[lo])
+        n = '%s.%s: not flat, at EnvLv %g = %s' % (name, key, self.envlv, gfmt(v))
+        if n not in self.nonflat:
+            self.nonflat.append(n)
+        return v
+
+
+def drc_dyn(db, env):
+    t = db['DrcTuningPara']
+    loc = t['LocalSetting']['LocalData']
+    d = {'Enable': int(t['Enable']),
+         'DrcGain': env.pick('DrcGain', t['DrcGain'], 'DrcGain'),
+         'Alpha': env.pick('DrcGain', t['DrcGain'], 'Alpha'),
+         'Clip': env.pick('DrcGain', t['DrcGain'], 'Clip'),
+         'Strength': env.pick('HiLight', t['HiLight'], 'Strength'),
+         'LocalWeit': env.pick('LocalData', loc, 'LocalWeit'),
+         'LocalAutoEnable': ci(env.pick('LocalData', loc, 'LocalAutoEnable')),
+         'LocalAutoWeit': env.pick('LocalData', loc, 'LocalAutoWeit'),
+         'GlobalContrast': env.pick('LocalData', loc, 'GlobalContrast'),
+         'LoLitContrast': env.pick('LocalData', loc, 'LoLitContrast')}
+    ls = t['LocalSetting']
+    for k in ('curPixWeit', 'preFrameWeit', 'Range_force_sgm', 'Range_sgm_cur', 'Range_sgm_pre'):
+        d[k] = f32(ls[k])
+    d['Space_sgm_cur'] = int(ls['Space_sgm_cur'])
+    d['Space_sgm_pre'] = int(ls['Space_sgm_pre'])
+    d['Scale_y'] = [int(v) for v in t['Scale_y']]
+    d['Edge_Weit'] = f32(t['Edge_Weit'])
+    d['IIR_frame'] = int(t['IIR_frame'])
+    d['CompressMode'] = t['CompressSetting']['Mode']
+    d['OutPutLongFrame'] = int(t.get('OutPutLongFrame', 0))
+    if len(d['Scale_y']) != DRC_Y_NUM:
+        sys.exit('--tone: Scale_y must have %d entries' % DRC_Y_NUM)
+    if d['CompressMode'] != 'COMPRESS_AUTO':
+        sys.exit('--tone: CompressSetting.Mode %s is not supported (COMPRESS_AUTO only)'
+                 % d['CompressMode'])
+    return d
+
+
+def drc_gain_y(gain, alpha):
+    # CalibrateDrcGainYV11: (unsigned short)(1024.0f * pow(DrcGain, 1 - alpha * luma[i]))
+    out = []
+    for lv in DRC_LUMA:
+        e = f32(1.0 - f32(alpha * lv))
+        out.append(ci(f32(1024.0 * f32(math.pow(gain, e)))))
+    return out
+
+
+def drc_expo(gain, l2s=1.0):
+    """AdrcExpoParaProcessing (v11), linear: compres_scl, min_ogain, compres_y."""
+    lr2 = f32(f32(fdiv(logf(f32(l2s * gain)), logf(2.0))) + 12.0)
+    offsetbits = f32(DRC_OFFSET_POW2 * (1 << DRC_LOG_Q))
+    hdrbits = f32(lr2 * (1 << DRC_LOG_Q))
+    hdrvalid = f32(hdrbits - offsetbits)
+    scl = ci(f32(fdiv(f32(12.0 * (1 << (DRC_LOG_Q * 2))), hdrvalid)))
+    ogain = ci(f32(f32(f32(fdiv(1.0, f32(l2s * gain))) * (1 << 15)) + 0.5))
+    validbits = f32(f32(DRC_RAW_BIT * (1 << DRC_LOG_Q)) - offsetbits)
+    cy = []
+    for l2 in DRC_LUMA2:
+        cp = f32(fdiv(f32(validbits - 0.0), f32(f32(hdrvalid - validbits) + DRC_COMPRESS_Y_OFFSET)))
+        cp2 = f32(validbits * f32(1.0 + cp))
+        cp3 = f32(hdrvalid * cp)
+        tmp = f32(fdiv(f32(l2 * hdrvalid), 24576.0))
+        cy.append(ci(f32(fdiv(f32(tmp * cp2), f32(tmp + cp3)))))
+    return scl, ogain, cy
+
+
+def drc_regs(d, gain=None):
+    """AdrcGetTuningProcResV11 + AdrcExpoParaProcessing, linear (L2S ratio 1).
+    gain overrides DrcGain (the drc-on variant). Returns (regs, notes)."""
+    g = d['DrcGain'] if gain is None else f32(gain)
+    g = clip(g, DRC_GAIN_MIN, DRC_GAIN_MAX)
+    notes = []
+    r = {}
+    S = lambda v, k: f32(v * k)
+    r['position'] = ci(f32(S(d['Clip'], 256.0) + 0.5))
+    r['hpdetail_ratio'] = ci(f32(S(d['LoLitContrast'], 4096.0) + 0.5))
+    r['lpdetail_ratio'] = ci(f32(S(d['GlobalContrast'], 4096.0) + 0.5))
+    r['weig_maxl'] = ci(f32(S(d['Strength'], 16.0) + 0.5))
+    r['weig_bilat'] = ci(f32(S(d['LocalWeit'], 16.0) + 0.5))
+    r['enable_soft_thd'] = d['LocalAutoEnable']
+    r['bilat_soft_thd'] = min(ci(f32(S(d['LocalAutoWeit'], 16383.0) + 0.5)), 16383)
+    r['gain_y'] = drc_gain_y(g, d['Alpha'])
+    r['bilat_wt_off'] = DRC_BILAT_WT_OFF
+    r['weicur_pix'] = ci(f32(S(d['curPixWeit'], 256.0) + 0.5))
+    wp = ci(f32(S(d['preFrameWeit'], 256.0) + 0.5))
+    if wp > 255:
+        notes.append('weipre_frame: rkaiq computes (unsigned char)(preFrameWeit %s x 256'
+                     % gfmt(d['preFrameWeit']))
+        notes.append('  + 0.5) = %d, which overflows u8 (undefined in C). Clamped to 255'
+                     ' (plan R4).' % wp)
+        wp = 255
+    r['weipre_frame'] = wp
+    r['force_sgm_inv0'] = ci(f32(S(d['Range_force_sgm'], 8191.0) + 0.5))
+    r['edge_scl'] = ci(f32(S(d['Edge_Weit'], 256.0) + 0.5))
+    r['space_sgm_inv1'] = d['Space_sgm_cur'] & 0xffff
+    r['space_sgm_inv0'] = d['Space_sgm_pre'] & 0xffff
+    r['range_sgm_inv1'] = ci(f32(S(d['Range_sgm_cur'], 8191.0) + 0.5))
+    r['range_sgm_inv0'] = ci(f32(S(d['Range_sgm_pre'], 8191.0) + 0.5))
+    r['scale_y'] = list(d['Scale_y'])
+    r['offset_pow2'] = DRC_OFFSET_POW2
+    r['delta_scalein'] = DRC_DELTA_SCALEIN
+    r['motion_scl'] = DRC_MOTION_SCL
+    scl, og, cy = drc_expo(g)
+    r['compres_scl'] = scl
+    r['min_ogain'] = (1 << 15) if d['OutPutLongFrame'] else og
+    r['compres_y'] = cy
+    return r, g, notes
+
+
+def dehaze_regs(db, env, on=False):
+    """DehazeEnableSetting + AdehazeProcess (v11_duo, auto, CtrlDataType EnvLv).
+    on=True is the dehaze-on variant (dc_en 1, enhance_en 0, hist_en 0,
+    cfg_alpha 0). The DehazeData/EnhanceData/HistData values are always
+    converted, also where rkaiq skips them because the switch is off."""
+    t = db['DehazeTuningPara']
+    ds, es, hs = t['dehaze_setting'], t['enhance_setting'], t['hist_setting']
+    en = int(t['Enable'])
+    if on:
+        en, dset, eset, hset = 1, 1, 0, 0
+    else:
+        dset, eset, hset = int(ds['en']), int(es['en']), int(hs['en'])
+    r = {}
+    # DehazeEnableSetting: enhance alone also turns dc on
+    r['dc_en'] = 1 if (dset or eset) else 0
+    r['enhance_en'] = 1 if eset else 0
+    r['hist_en'] = 1 if hset else 0
+    r['cfg_alpha'] = clip(ci(f32(f32(0.0 if on else t['cfg_alpha']) * 256.0)), 0, 255)
+    D, E, H = ds['DehazeData'], es['EnhanceData'], hs['HistData']
+    p = lambda data, k, nm: env.pick(nm, data, k)
+    for k, bi, bf in (('dc_min_th', 8, 0), ('dc_max_th', 8, 0), ('yhist_th', 8, 0),
+                      ('dark_th', 8, 0), ('bright_min', 8, 0), ('bright_max', 8, 0),
+                      ('wt_max', 0, 8), ('air_min', 8, 0), ('air_max', 8, 0),
+                      ('tmax_base', 8, 0), ('tmax_off', 0, 10), ('tmax_max', 0, 10),
+                      ('cfg_wt', 0, 8), ('cfg_air', 8, 0), ('cfg_tmax', 0, 10),
+                      ('range_sigma', 0, 8), ('space_sigma_cur', 0, 8),
+                      ('space_sigma_pre', 0, 8), ('bf_weight', 0, 8), ('dc_weitcur', 0, 8)):
+        r['range_sima' if k == 'range_sigma' else k] = ClipValueV11Duo(p(D, k, 'DehazeData'), bi, bf)
+    yblk = p(D, 'yblk_th', 'DehazeData')
+    r['air_lc_en'] = 1 if ds['air_lc_en'] else 0
+    r['stab_fnum'] = ClipValueV11Duo(ds['stab_fnum'], 5, 0)
+    sg, ws, asg, ts, pw = (f32(ds[k]) for k in ('sigma', 'wt_sigma', 'air_sigma', 'tmax_sigma',
+                                                 'pre_wet'))
+    r['iir_sigma'] = clip(ci(f32(fdiv(256.0, sg))), 0, 255) if sg else 0x1
+    r['iir_wt_sigma'] = (clip(ci(f32(fdiv(1024.0, f32(f32(8.0 * ws) + 0.5)))), 0, 0x7ff)
+                         if ws >= 0 else 0x7ff)
+    r['iir_air_sigma'] = clip(ci(f32(fdiv(1024.0, asg))), 0, 255) if asg else 0x8
+    r['iir_tmax_sigma'] = clip(ci(f32(fdiv(1.0, ts))), 0, 0x7ff) if ts else 0x5f
+    r['iir_pre_wet'] = clip(ci(f32(pw - 1.0)), 0, 15)
+    r['gaus_h'] = list(DHAZ_GAUS_H)
+    r['enhance_value'] = ClipValueV11Duo(p(E, 'enhance_value', 'EnhanceData'), 4, 10)
+    r['enhance_chroma'] = ClipValueV11Duo(p(E, 'enhance_chroma', 'EnhanceData'), 4, 10)
+    ec = es['enhance_curve']
+    if len(ec) != 17:
+        sys.exit('--tone: enhance_curve must have 17 entries')
+    r['enh_curve'] = [ci(f32(v)) & 0xffff for v in ec]
+    r['hist_gratio'] = ClipValueV11Duo(p(H, 'hist_gratio', 'HistData'), 5, 3)
+    r['hist_th_off'] = ClipValueV11Duo(p(H, 'hist_th_off', 'HistData'), 8, 0)
+    r['hist_k'] = ClipValueV11Duo(p(H, 'hist_k', 'HistData'), 3, 2)
+    r['hist_min'] = ClipValueV11Duo(p(H, 'hist_min', 'HistData'), 1, 8)
+    r['cfg_gratio'] = ClipValueV11Duo(p(H, 'cfg_gratio', 'HistData'), 5, 8)
+    r['hist_scale'] = ClipValueV11Duo(p(H, 'hist_scale', 'HistData'), 5, 8)
+    hp = 1 if hs['hist_para_en'] else 0
+    r['hpara_en'] = hp if r['dc_en'] else 1
+    r['sigma_lut'] = [DHAZ_SIGMA_LUT_FALLBACK] * DHAZ_SIGMA_LUT_NUM
+    r['round_en'] = 1
+    return {'enable': en, 'regs': r, 'yblk_th_ratio': yblk}
+
+
+def lut3d_identity():
+    """KU rkisp2_params_3dlut: r = (ri << 7) - (ri >> 3), g = (gi << 9) - (gi >> 3),
+    b = (bi << 7) - (bi >> 3) at index b * 81 + g * 9 + r."""
+    out = []
+    for b in range(LUT3D_GRID):
+        for g in range(LUT3D_GRID):
+            for r in range(LUT3D_GRID):
+                out.append(((r << 7) - (r >> 3), (g << 9) - (g >> 3), (b << 7) - (b >> 3)))
+    return out
+
+
+def lut3d_check(tab, what):
+    if len(tab) != LUT3D_N:
+        sys.exit('--tone: %s has %d entries, not %d' % (what, len(tab), LUT3D_N))
+    for i, e in enumerate(tab):
+        if any(v < 0 or v > m for v, m in zip(e, LUT3D_MAX)):
+            sys.exit('--tone: %s entry %d %s out of range (r, b <= 1023, g <= 4095)'
+                     % (what, i, list(e)))
+    return tab
+
+
+def lut3d_iq_look(db):
+    """ALut3D.lutAll[0] (the one profile), index for index (Isp20Params.cpp
+    copies look_up_table_r/g/b straight through)."""
+    a = db['ALut3D']['lutAll']
+    if len(a) != 1:
+        sys.exit('--tone: ALut3D has %d profiles; only one is supported' % len(a))
+    ga = a[0]['gain_alpha']['alpha']
+    if any(f32(v) != 1.0 for v in ga):
+        sys.exit('--tone: ALut3D gain_alpha.alpha is not all 1 (gain-varying look unsupported)')
+    T = a[0]['Table']
+    tab = list(zip(*(T['look_up_table_' + c] for c in 'rgb')))
+    tab = [tuple(int(v) for v in e) for e in tab]
+    return lut3d_check(tab, 'ALut3D %s' % a[0]['name']), a[0]['name']
+
+
+def lut3d_rbswap(ident):
+    """Validation cube from the identity: output R takes the input's B and
+    output B the input's R (the phase-3 swap test)."""
+    return [(b, g, r) for (r, g, b) in ident]
+
+
+def lut3d_orientation(tab):
+    """IQ orientation check (plan 3.3): entries 720..728 are b = 8, g = 8,
+    r = 0..8, so r must ramp while g and b sit at their maxima."""
+    run = tab[720:729]
+    return (all(e[1] == 4095 and e[2] == 1023 for e in run) and
+            all(y[0] >= x[0] for x, y in zip(run, run[1:])) and run[-1][0] == 1023 and
+            run[0][0] < run[-1][0])
+
+
+def tone_header(meta, title, lines):
+    L = ['# Generated by tools/rkaiq-iq-to-yaml.py --tone (rk3588-cameras). Do not edit by hand.',
+         '# Source IQ: %s' % meta['iq_name'],
+         '#   sha256 %s' % meta['sha256'],
+         '# ' + title]
+    L += ['#   ' + l for l in lines]
+    return L
+
+
+def drc_emit_yaml(regs, enable, gain, iir_frames, meta, notes):
+    lines = ['rkaiq: scene_isp30.adrc_calib_V2.DrcTuningPara, AdrcGetTuningProcResV11 +',
+             '  AdrcExpoParaProcessing (DRC v11), linear: L2S ratio 1, CompressSetting AUTO.',
+             'Register values (rkisp2-config.h struct rkisp2_params_drc, camelCase). Every',
+             '  IQ table is EnvLv-keyed and flat, so one fixed set (see tone-info.txt).',
+             'DrcGain %s%s.' % (gfmt(gain), ' (--drc-gain, opt-in variant; not the IQ value)'
+                                if enable else ' (the IQ value; unity gainY)'),
+             'iirWeight is not stored: the IPA sends the block on frames 0..iirFrames-1 with',
+             '  iir_weight = round(64 (n - 1) / n), n = min(frame + 1, iirFrames), then stops.']
+    if enable:
+        lines.append('enable: true. Opt-in only; the IQ has DrcTuningPara.Enable 0.')
+    else:
+        lines.append('enable: false: the IQ has DrcTuningPara.Enable 0, so rkaiq bypasses DRC in')
+        lines.append('  linear mode. The IPA sends no DRC block. The values are kept for reference.')
+    lines += notes
+    L = tone_header(meta, 'Drc, %s' % TONE_BLOCK['drc'], lines)
+    L.append('  - %s:%s# %s' % (TONE_ALGO['drc'], ' ' * max(1, 30 - len(TONE_ALGO['drc'])),
+                                TONE_BLOCK['drc']))
+    L.append('      enable: %s' % ('true' if enable else 'false'))
+    L.append('      iirFrames: %d' % iir_frames)
+    for n in DRC_FIELDS:
+        L.append('      %s: %s' % (camel(n), yfmt(regs[n])))
+    return '\n'.join(L) + '\n'
+
+
+def dehaze_emit_yaml(dh, on, meta):
+    r = dh['regs']
+    lines = ['rkaiq: scene_isp30.adehaze_calib_v30.DehazeTuningPara, DehazeEnableSetting +',
+             '  GetDehazeParamsV11duo/GetEnhanceParamsV11duo/GetHistParamsV11duo (v11_duo).',
+             'Register values (rkisp2-config.h struct rkisp2_params_dhaz, camelCase).']
+    if on:
+        lines += ['dehaze-on (opt-in variant, not the IQ switches): dcEn 1, enhanceEn 0,',
+                  '  histEn 0, cfgAlpha 0 (adaptive air light).',
+                  'Not for unite (dual-core) sinks until soft write-back exists (plan R3, Q7).']
+    else:
+        lines += ['IQ switches: Enable 1, dehaze/enhance/hist_setting.en 0, so the module is on',
+                  '  with dcEn = enhanceEn = histEn = 0: a pass-through that still gives DHAZ',
+                  '  stats. rkaiq does not compute the remaining fields in this state; they',
+                  '  are converted anyway and have no effect on the image.']
+    lines += ['Not stored: yblk_th = yblkThRatio x ceil(w/16) x ceil(h/16) from the ISP sink',
+              '  (clamped to 255), sigma_idx = (i + 1) x 16, and the soft write-back fields.',
+              'sigmaLut: rkaiq\'s 0x200 fallback (its YNR-coupled curve is deferred).',
+              'softWriteBack false: soft_wr_en stays 0.']
+    L = tone_header(meta, 'Dehaze, %s' % TONE_BLOCK['dehaze'], lines)
+    L.append('  - %s:%s# %s' % (TONE_ALGO['dehaze'], ' ' * max(1, 30 - len(TONE_ALGO['dehaze'])),
+                                TONE_BLOCK['dehaze']))
+    L.append('      enable: %s' % ('true' if dh['enable'] else 'false'))
+    L.append('      softWriteBack: false')
+    L.append('      yblkThRatio: %s' % gfmt(dh['yblk_th_ratio']))
+    for n in DHAZ_FIELDS:
+        L.append('      %s: %s' % (camel(n), yfmt(r[n])))
+    return '\n'.join(L) + '\n'
+
+
+def lut3d_emit_yaml(kind_, tab, meta, name=None):
+    if kind_ == 'identity':
+        lines = ['Identity cube (rkisp2-config.h struct rkisp2_params_3dlut formula). The IQ has',
+                 '  lut3d_calib.common.enable 0, so rkaiq bypasses the 3DLUT; the identity is',
+                 '  its image-neutral equivalent with the module on.']
+    elif kind_ == 'iq-look':
+        lines = ['IQ look (opt-in only): lut3d_calib.ALut3D.lutAll[0] "%s", index for index.' % name,
+                 '  A strong look, not the IQ default (common.enable 0). gain_alpha all 1.']
+    else:
+        lines = ['VALIDATION ONLY: R/B swap cube built from the identity (output R = input B,',
+                 '  output B = input R). Not a tuning.']
+    if kind_ != 'identity':
+        lines += ['table: 729 [r, g, b] entries, index b * 81 + g * 9 + r (red fastest);',
+                  '  one line per (b, g) run of 9. r and b are 10 bit, g 12 bit.']
+    L = tone_header(meta, 'Lut3d, %s' % TONE_BLOCK['lut3d'], lines)
+    L.append('  - %s:%s# %s' % (TONE_ALGO['lut3d'], ' ' * max(1, 30 - len(TONE_ALGO['lut3d'])),
+                                TONE_BLOCK['lut3d']))
+    if kind_ == 'identity':
+        L.append('      identity: true')
+        return '\n'.join(L) + '\n'
+    L.append('      table: [')
+    for k in range(LUT3D_N // LUT3D_GRID):
+        run = tab[k * LUT3D_GRID:(k + 1) * LUT3D_GRID]
+        L.append('        %s%s' % (', '.join('[ %d, %d, %d ]' % e for e in run),
+                                   ',' if k < LUT3D_N // LUT3D_GRID - 1 else ''))
+    L.append('      ]')
+    return '\n'.join(L) + '\n'
+
+
+def lut3d_stats(tab, ident):
+    d = [abs(a - b) for e, i in zip(tab, ident) for a, b in zip(e, i)]
+    return sum(d) / float(len(d)), max(d)
+
+
+def tone_build(iq, drc_gain, envlv):
+    sc = tone_scene(iq)
+    env = EnvLv(envlv)
+    d = drc_dyn(sc['adrc_calib_V2'], env)
+    out = {}
+    off, g0, n_off = drc_regs(d)
+    on, g1, n_on = drc_regs(d, drc_gain)
+    out['drc'] = (off, g0, n_off, d)
+    out['drc-on'] = (on, g1, n_on, d)
+    dz = sc['adehaze_calib_v30']
+    out['dehaze'] = dehaze_regs(dz, env)
+    out['dehaze-on'] = dehaze_regs(dz, env, on=True)
+    lc = sc['lut3d_calib']
+    ident = lut3d_identity()
+    look, look_name = lut3d_iq_look(lc)
+    out['lut3d'] = {'identity': ident, 'look': look, 'look_name': look_name,
+                    'rbswap': lut3d_check(lut3d_rbswap(ident), 'rbswap'),
+                    'enable': int(lc['common']['enable']),
+                    'mlut_zero': all(int(v) == 0 for c in 'rgb'
+                                     for v in lc['MLut3D']['Table']['look_up_table_' + c])}
+    out['env'] = env
+    return out
+
+
+def tone_info(t, drc_gain, envlv):
+    off, g0, n_off, d = t['drc']
+    on, g1, _, _ = t['drc-on']
+    lu = t['lut3d']
+    m, mx = lut3d_stats(lu['look'], lu['identity'])
+    L = ['rkaiq-iq-to-yaml --tone reference (not put in any yaml)',
+         'Modules: DRC v11 (adrc_calib_V2), dehaze v11_duo (adehaze_calib_v30), 3DLUT v1',
+         '  (lut3d_calib); RK/cmake/BuildOptions.cmake for ISP30.',
+         'CtrlDataType: absent from this IQ; rkaiq\'s default is CTRLDATATYPE_ENVLV, and the',
+         '  IQ rows are keyed by EnvLv. No row is ISO-keyed, so the gain = ISO / 50 mapping',
+         '  of the stage-5 rows is not involved.',
+         'EnvLv: %s' % ('every row flat, so one value each (no --envlv needed)'
+                        if not t['env'].nonflat else
+                        '--envlv %g used for the non-flat rows below' % envlv)]
+    L += ['  ' + n for n in t['env'].nonflat]
+    L += ['  ' + n for n in t['env'].notes]
+    L += ['DRC: IQ Enable %d -> drc.yaml enable: false. DrcGain %s: gainY %s.'
+          % (d['Enable'], gfmt(g0), 'flat 1024 (unity)' if set(off['gain_y']) == {1024}
+             else 'not unity'),
+          '  compresScl %d, minOgain %d, position %d, deltaScalein %d.'
+          % (off['compres_scl'], off['min_ogain'], off['position'], off['delta_scalein'])]
+    L += ['  ' + n for n in n_off]
+    L += ['drc-on: --drc-gain %s (clamped to [1, 8] as rkaiq): gainY %s,'
+          % (gfmt(drc_gain), on['gain_y']),
+          '  compresScl %d, minOgain %d, compresY %s.' % (on['compres_scl'], on['min_ogain'],
+                                                           on['compres_y'])]
+    dz = t['dehaze']['regs']
+    L += ['Dehaze: IQ switches -> enable %d dcEn %d enhanceEn %d histEn %d hparaEn %d airLcEn %d'
+          % (t['dehaze']['enable'], dz['dc_en'], dz['enhance_en'], dz['hist_en'], dz['hpara_en'],
+             dz['air_lc_en']),
+          '  (rkaiq pass-through; it sets hpara_en/air_lc_en only inside the gated',
+          '  GetHistParams/GetDehazeParams, so its own register there may be 0; no image effect',
+          '  with dc/enhance/hist off). yblkThRatio %s: yblk_th 23 at 2304x1296, 93 at'
+          % gfmt(t['dehaze']['yblk_th_ratio']),
+          '  4608x2592 (the IPA computes it).',
+          'dehaze-on: dcEn 1 enhanceEn 0 histEn 0 cfgAlpha 0.',
+          '3DLUT: IQ common.enable %d (rkaiq bypass) -> lut3d-identity.yaml (identity: true).'
+          % lu['enable'],
+          '  IQ look "%s": mean |delta| from identity %.0f codes, max %d; orientation check'
+          % (lu['look_name'], m, mx),
+          '  (entries 720..728: r ramps, g 4095, b 1023): %s.'
+          % ('PASS' if lut3d_orientation(lu['look']) else 'FAIL'),
+          '  MLut3D: %s; never imported.' % ('all zeros' if lu['mlut_zero'] else 'NOT all zeros'),
+          'Setting/SNR: none of the three modules has a Setting/SNR_Mode split; --snr unused.',
+          'Ignored:']
+    L += ['  ' + k for k in TONE_IGNORED]
+    return '\n'.join(L) + '\n'
+
+
+TONE_FILES = ('drc.yaml', 'drc-on.yaml', 'dehaze.yaml', 'dehaze-on.yaml', 'lut3d-identity.yaml',
+              'lut3d-iq-look.yaml', 'lut3d-rbswap.yaml', 'tone-info.txt')
+
+
+def tone_write(iq, raw, iq_path, out_dir, drc_gain, envlv):
+    meta = {'iq_name': os.path.basename(iq_path), 'sha256': hashlib.sha256(raw).hexdigest()}
+    t = tone_build(iq, drc_gain, envlv)
+    off, g0, n_off, d = t['drc']
+    on, g1, n_on, _ = t['drc-on']
+    lu = t['lut3d']
+    files = {
+        'drc.yaml': drc_emit_yaml(off, False, g0, d['IIR_frame'], meta, n_off),
+        'drc-on.yaml': drc_emit_yaml(on, True, g1, d['IIR_frame'], meta, n_on),
+        'dehaze.yaml': dehaze_emit_yaml(t['dehaze'], False, meta),
+        'dehaze-on.yaml': dehaze_emit_yaml(t['dehaze-on'], True, meta),
+        'lut3d-identity.yaml': lut3d_emit_yaml('identity', lu['identity'], meta),
+        'lut3d-iq-look.yaml': lut3d_emit_yaml('iq-look', lu['look'], meta, lu['look_name']),
+        'lut3d-rbswap.yaml': lut3d_emit_yaml('rbswap', lu['rbswap'], meta),
+        'tone-info.txt': tone_info(t, drc_gain, envlv),
+    }
+    os.makedirs(out_dir, exist_ok=True)
+    for fn in TONE_FILES:
+        with open(os.path.join(out_dir, fn), 'w') as f:
+            f.write(files[fn])
+    return files
+
+
 # Embedded imx708 numbers for --selftest (IQ sha256 405f0369..., and the
 # 25-vector of libcamera src/ipa/rkisp2/data/imx708.yaml at e17a8882).
 AE_ST_GRID = [
@@ -1068,7 +1621,178 @@ AE_ST_ROUTE = {'TimeDot': [0, 0.01, 0.01, 0.02, 0.03, 0.03], 'GainDot': [1, 1, 4
 AE_ST_SETPOINT = {'ExpLevel': [0, 0.06, 0.15, 0.5, 0.9, 1], 'DySetpoint': [40, 40, 40, 35, 35, 35]}
 
 
-def selftest(ae_mode):
+# Embedded imx708 numbers for --tone --selftest (IQ sha256 405f0369...):
+# ALut3D "Normal" entries 720..728 (b = 8, g = 8, r = 0..8) and 0..8.
+TONE_ST_LOOK_END = [(695, 4095, 1023), (695, 4095, 1023), (703, 4095, 1023), (725, 4095, 1023),
+                    (761, 4095, 1023), (811, 4095, 1023), (874, 4095, 1023), (946, 4095, 1023),
+                    (1023, 4095, 1023)]
+TONE_ST_LOOK_START = [(0, 0, 0), (20, 0, 0), (205, 0, 0), (415, 1, 0), (626, 0, 0), (829, 1, 0),
+                      (1023, 1, 0), (1023, 637, 159), (1023, 1771, 443)]
+TONE_ST_DRC = {'DrcTuningPara': {
+    'Enable': 0,
+    'DrcGain': {'EnvLv': [0, 0.5, 1], 'DrcGain': [1, 1, 1], 'Alpha': [0.2, 0.2, 0.2],
+                'Clip': [16, 16, 16]},
+    'HiLight': {'EnvLv': [0, 0.5, 1], 'Strength': [1, 1, 1]},
+    'LocalSetting': {'LocalData': {'EnvLv': [0, 0.5, 1], 'LocalWeit': [1, 1, 1],
+                                   'LocalAutoEnable': [1, 1, 1],
+                                   'LocalAutoWeit': [0.037477] * 3,
+                                   'GlobalContrast': [0, 0, 0], 'LoLitContrast': [0, 0, 0]},
+                     'curPixWeit': 0.376471, 'preFrameWeit': 1, 'Range_force_sgm': 0,
+                     'Range_sgm_cur': 0.125015, 'Range_sgm_pre': 0.125015,
+                     'Space_sgm_cur': 4068, 'Space_sgm_pre': 3968},
+    'CompressSetting': {'Mode': 'COMPRESS_AUTO', 'Manual_curve': [0] * 17},
+    'Scale_y': [0, 2, 20, 76, 193, 381, 631, 772, 919, 1066, 1211, 1479, 1700, 1863, 1968,
+                2024, 2048],
+    'ByPassThr': 0, 'Edge_Weit': 0.0627451, 'OutPutLongFrame': 0, 'IIR_frame': 16,
+    'Tolerance': 0, 'damp': 0.9}}
+
+
+def tone_golden(iq_path, golden, check):
+    """Regenerate the stage-5 and --ae outputs without --tone in a temp dir
+    and compare them byte for byte with the golden dir."""
+    import subprocess
+    import tempfile
+    me = os.path.abspath(__file__)
+    with tempfile.TemporaryDirectory() as tmp:
+        runs = (('s5', []), ('fk', ['--full-kernels']), ('ae', ['--ae']))
+        for d, extra in runs:
+            rc = subprocess.call([sys.executable, '-I', me, '--iq', iq_path, '--out',
+                                  os.path.join(tmp, d)] + extra, stdout=subprocess.DEVNULL)
+            check('golden: run %s exits 0' % (d if extra else 'default'), rc == 0)
+        pairs = [('s5/luma_noise_reduction.yaml', 'luma_noise_reduction.yaml'),
+                 ('s5/chroma_noise_reduction.yaml', 'chroma_noise_reduction.yaml'),
+                 ('s5/sharpen.yaml', 'sharpen.yaml'),
+                 ('fk/sharpen.yaml', 'sharpen-full-kernels.yaml'),
+                 ('ae/ae_weights.yaml', 'ae_weights.yaml'),
+                 ('ae/agc-info.txt', 'agc-info.txt')]
+        for a, b in pairs:
+            gb = os.path.join(golden, b)
+            ok = os.path.exists(gb) and open(os.path.join(tmp, a), 'rb').read() == open(gb, 'rb').read()
+            check('golden: %s byte-identical' % b, ok)
+        # midpoint-report.txt: the golden file has a hand-appended section
+        # after the generated lines.
+        gen = open(os.path.join(tmp, 's5', 'midpoint-report.txt'), 'rb').read()
+        gr = os.path.join(golden, 'midpoint-report.txt')
+        check('golden: midpoint-report.txt generated lines identical',
+              os.path.exists(gr) and open(gr, 'rb').read().startswith(gen))
+
+
+def tone_selftest(check, iq_path, golden):
+    # DRC
+    env = EnvLv(None)
+    d = drc_dyn(TONE_ST_DRC, env)
+    r1, g1, n1 = drc_regs(d)
+    check('DRC compres_scl 6144 at G=1', r1['compres_scl'] == 6144)
+    check('DRC min_ogain 32768 at G=1', r1['min_ogain'] == 32768)
+    check('DRC gain_y all 1024 at G=1', r1['gain_y'] == [1024] * 17)
+    check('DRC position 4096, delta_scalein 64', r1['position'] == 4096 and
+          r1['delta_scalein'] == 64)
+    check('DRC weig_maxl 16, weig_bilat 16, bilat_soft_thd 614',
+          (r1['weig_maxl'], r1['weig_bilat'], r1['bilat_soft_thd']) == (16, 16, 614))
+    check('DRC weicur_pix 96, edge_scl 16, range_sgm_inv0/1 1024',
+          (r1['weicur_pix'], r1['edge_scl'], r1['range_sgm_inv0'], r1['range_sgm_inv1']) ==
+          (96, 16, 1024, 1024))
+    check('DRC weipre_frame 256.5 clamped to 255 and flagged',
+          r1['weipre_frame'] == 255 and any('overflows u8' in n for n in n1))
+    check('DRC iir_weight ramp 0, 32, 43 .. 60 (IPA rule, rkaiq formula)',
+          [ci(f32(f32(fdiv(f32(n - 1.0), float(n))) * 64.0) + 0.5) for n in
+           [min(f + 1, 16) for f in range(17)]][:3] == [0, 32, 43] and
+          ci(f32(f32(15.0 / 16.0) * 64.0) + 0.5) == 60)
+    check('DRC compres_y starts at 0, monotonic, ends <= 8192',
+          r1['compres_y'][0] == 0 and r1['compres_y'][-1] <= 8192 and
+          all(b >= a for a, b in zip(r1['compres_y'], r1['compres_y'][1:])))
+    r2, g2, _ = drc_regs(d, 2.0)
+    check('DRC gain_y monotonic increasing at G=2, 1024*2^0.8 .. 2048',
+          all(b > a for a, b in zip(r2['gain_y'], r2['gain_y'][1:])) and
+          r2['gain_y'][-1] == 2048 and r2['gain_y'][0] == int(1024 * 2 ** 0.8))
+    check('DRC G=2: compres_scl 4915, min_ogain 16384',
+          (r2['compres_scl'], r2['min_ogain']) == (4915, 16384))
+    check('DRC --drc-gain clamps to [1, 8]', drc_regs(d, 20.0)[1] == 8.0 and
+          drc_regs(d, 0.5)[1] == 1.0)
+    check('DRC flat rows noted', len(env.notes) >= 9 and not env.nonflat)
+    bad = json.loads(json.dumps(TONE_ST_DRC))
+    bad['DrcTuningPara']['DrcGain']['DrcGain'] = [1, 2, 3]
+    try:
+        drc_dyn(bad, EnvLv(None))
+        check('refuses a non-flat EnvLv row without --envlv', False)
+    except SystemExit:
+        check('refuses a non-flat EnvLv row without --envlv', True)
+    e2 = EnvLv(0.25)
+    check('--envlv 0.25 interpolates DrcGain 1..2..3 to 1.5',
+          drc_dyn(bad, e2)['DrcGain'] == 1.5 and e2.nonflat)
+    try:
+        tone_scene({'main_scene': [{'sub_scene': [{'scene_isp30': {'adrc_calib_V2': {}}}]}]})
+        check('refuses an IQ with a missing section', False)
+    except SystemExit:
+        check('refuses an IQ with a missing section', True)
+    # Dehaze clip rules (ClipValueV11Duo)
+    check('ClipValueV11Duo(0.9, 0, 8) = 230 (wt_max)', ClipValueV11Duo(0.9, 0, 8) == 230)
+    check('ClipValueV11Duo(0.1, 0, 10) = 102 (tmax_off)', ClipValueV11Duo(0.1, 0, 10) == 102)
+    check('ClipValueV11Duo(0.8, 0, 10) = 819 (tmax_max)', ClipValueV11Duo(0.8, 0, 10) == 819)
+    check('ClipValueV11Duo(2.5, 4, 10) = 2560 (enhance_value)',
+          ClipValueV11Duo(2.5, 4, 10) == 2560)
+    check('ClipValueV11Duo(0.015, 1, 8) = 3 (hist_min)', ClipValueV11Duo(0.015, 1, 8) == 3)
+    check('ClipValueV11Duo(300, 8, 0) = 255 (saturates)', ClipValueV11Duo(300, 8, 0) == 255)
+    check('ClipValueV11Duo(-1, 8, 0) = 0 (floor)', ClipValueV11Duo(-1, 8, 0) == 0)
+    check('ClipValueV11Duo(0.14, 0, 8) = 35 (range_sima)', ClipValueV11Duo(0.14, 0, 8) == 35)
+    # 3DLUT
+    ident = lut3d_identity()
+    check('identity has 729 entries', len(ident) == LUT3D_N)
+    check('identity corners (0,0,0) and (1023,4095,1023)',
+          ident[0] == (0, 0, 0) and ident[-1] == (1023, 4095, 1023))
+    check('identity red fastest: entry 1 = (128,0,0), 9 = (0,512,0), 81 = (0,0,128)',
+          ident[1] == (128, 0, 0) and ident[9] == (0, 512, 0) and ident[81] == (0, 0, 128))
+    check('identity entry 720 = r 0 at b 8 g 8', ident[720] == (0, 4095, 1023))
+    sw = lut3d_rbswap(ident)
+    check('rbswap swaps r and b, keeps g', all((a[0], a[1], a[2]) == (b[2], b[1], b[0])
+                                               for a, b in zip(sw, ident)))
+    look = [(0, 0, 0)] * 720 + TONE_ST_LOOK_END
+    check('IQ look orientation (720..728 r ramps, g 4095, b 1023)', lut3d_orientation(look))
+    check('orientation check rejects the transposed (blue fastest) order',
+          not lut3d_orientation([(1023, 4095, 0)] * 720 + [(e[2], e[1], e[0]) for e in
+                                                           TONE_ST_LOOK_END]))
+    check('IQ look start in range', all(e[0] <= 1023 and e[1] <= 4095 and e[2] <= 1023
+                                        for e in TONE_ST_LOOK_START))
+    for what, tab in (('728-entry table', ident[:728]),
+                      ('g > 4095', [(0, 4096, 0)] + ident[1:]),
+                      ('r > 1023', [(1024, 0, 0)] + ident[1:])):
+        try:
+            lut3d_check(tab, what)
+            check('refuses a %s' % what, False)
+        except SystemExit:
+            check('refuses a %s' % what, True)
+    y = lut3d_emit_yaml('rbswap', sw, {'iq_name': 'x', 'sha256': '0'})
+    rows = [l for l in y.splitlines() if l.startswith('        [')]
+    check('lut3d yaml 81 lines of 9 entries', len(rows) == 81 and
+          all(l.count('[') == 9 for l in rows))
+    if iq_path:
+        raw = open(iq_path, 'rb').read()
+        iq = json.loads(raw)
+        t = tone_build(iq, 2.0, None)
+        lu = t['lut3d']
+        check('IQ: ALut3D look orientation', lut3d_orientation(lu['look']))
+        check('IQ: ALut3D look entries 720..728 = embedded', lu['look'][720:] == TONE_ST_LOOK_END)
+        check('IQ: MLut3D all zeros (never imported)', lu['mlut_zero'])
+        check('IQ: DRC gain_y unity, enable 0', t['drc'][0]['gain_y'] == [1024] * 17 and
+              t['drc'][3]['Enable'] == 0)
+        dz = t['dehaze']['regs']
+        check('IQ: dehaze pass-through enable 1 dc 0 enhance 0 hist 0 hpara 1',
+              (t['dehaze']['enable'], dz['dc_en'], dz['enhance_en'], dz['hist_en'],
+               dz['hpara_en']) == (1, 0, 0, 0, 1))
+        check('IQ: dehaze values (dc_min/max 64/192, wt_max 230, air 200/250, gaus 8,4,2)',
+              (dz['dc_min_th'], dz['dc_max_th'], dz['wt_max'], dz['air_min'], dz['air_max'],
+               dz['gaus_h']) == (64, 192, 230, 200, 250, [8, 4, 2]))
+        don = t['dehaze-on']['regs']
+        check('IQ: dehaze-on dc 1 enhance 0 hist 0 cfg_alpha 0',
+              (don['dc_en'], don['enhance_en'], don['hist_en'], don['cfg_alpha']) == (1, 0, 0, 0))
+        check('IQ: every EnvLv row flat', not t['env'].nonflat)
+        if golden:
+            tone_golden(iq_path, golden, check)
+    else:
+        print('SKIP IQ and golden checks (give --iq IQ.json [--golden DIR])')
+
+
+def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None):
     fails = []
 
     def check(name, ok):
@@ -1117,6 +1841,9 @@ def selftest(ae_mode):
         except SystemExit:
             check('refuses a 25-entry AecGridWeight', True)
 
+    if tone_mode:
+        tone_selftest(check, iq_path, golden)
+
     print('SELFTEST %s (%d failed)' % ('FAIL' if fails else 'PASS', len(fails)))
     return 1 if fails else 0
 
@@ -1142,16 +1869,38 @@ def main():
                     help='AE: write ae_weights.yaml (AeMeteringMode) and agc-info.txt instead')
     ap.add_argument('--max-again', type=float, default=16.0,
                     help='--ae: Route gain cap (IMX708 analogue maximum)')
-    ap.add_argument('--selftest', action='store_true', help='offline checks (add --ae for AE)')
+    ap.add_argument('--tone', action='store_true',
+                    help='DRC/dehaze/3DLUT: write the --tone snippets and tone-info.txt instead')
+    ap.add_argument('--drc-gain', type=float, default=2.0,
+                    help='--tone: DrcGain of the opt-in drc-on.yaml (rkaiq range 1..8)')
+    ap.add_argument('--envlv', type=float, default=None,
+                    help='--tone: EnvLv (0..1) for IQ rows that are not flat (refused otherwise)')
+    ap.add_argument('--golden', help='--tone --selftest: dir of the stage-5/--ae outputs to diff')
+    ap.add_argument('--selftest', action='store_true',
+                    help='offline checks (add --ae for AE, --tone [--iq IQ --golden DIR] for tone)')
     a = ap.parse_args()
 
+    if a.ae and a.tone:
+        ap.error('--ae and --tone are separate runs')
     if a.selftest:
-        return selftest(a.ae)
+        return selftest(a.ae, a.tone, a.iq if a.tone else None, a.golden)
     if not a.iq:
         ap.error('--iq is required')
 
     raw = open(a.iq, 'rb').read()
     iq = json.loads(raw)
+
+    if a.tone:
+        if not a.out:
+            ap.error('--out is required with --tone')
+        if not (DRC_GAIN_MIN <= a.drc_gain <= DRC_GAIN_MAX):
+            ap.error('--drc-gain must be in [%g, %g] (rkaiq DRCGAINMIN..DRCGAINMAX)'
+                     % (DRC_GAIN_MIN, DRC_GAIN_MAX))
+        files = tone_write(iq, raw, a.iq, a.out, a.drc_gain, a.envlv)
+        print(files['tone-info.txt'], end='')
+        for fn in TONE_FILES:
+            print('wrote %s' % os.path.join(a.out, fn))
+        return 0
 
     if a.ae:
         if not a.out:
