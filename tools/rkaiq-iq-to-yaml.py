@@ -12,9 +12,10 @@ It ports, in this file only, rkaiq's
 plus the *_init_params_json_* copies from the CalibDbV2 structs, with IEEE
 float32 arithmetic emulated op by op so the result matches the C build.
 
-Output rows are register values keyed by gain (ISO = gain x 100, the
-convention the rkisp2 IPA already uses for BNR), for the IQ rows gain 0.5 ..
-128 (ISO 50 .. 12800). The IPA holds the first/last row outside that range.
+Output rows are register values keyed by sensor gain with rkaiq's own
+mapping ISO = again x dgain x 50, i.e. gain = ISO / 50, for the IQ rows
+gain 1 .. 256 (ISO 50 .. 12800). The IPA reads the sensor gain directly and
+holds the first/last row outside that range.
 Field names are the rkisp2-config.h struct members in camelCase. The
 frame-size fields (rnr_center_h/v, rnr_max_r, local_gainscale,
 frame_full_size) are not stored: the IPA computes them in configure().
@@ -22,10 +23,17 @@ frame_full_size) are not stored: the IPA computes them in configure().
 A midpoint check compares, for every row pair, the IPA's register-space
 interpolation at the geometric-mean gain against rkaiq's own select +
 fix_transfer at that gain. A pair whose worst field is off by more than
-max(2 LSB, 2% of the field's range) gets the midpoint row added.
+max(2 LSB, 2% of the field's range) gets the midpoint row added. For SHARP
+pbf/bf sigma_inv (and their shifts) the IPA rule is the renormalised
+sigma-domain lerp (see ipa_lerp), which is what the check uses.
+
+--full-kernels (default off) emits the SHARP pbf/bf/gaus kernels from the
+IQ's static kernel_para coefficient arrays (rkaiq's kernel_sigma_enable 0
+path) instead of rkaiq's actual output for this IQ (kernel_sigma_enable 1
+with all sigmas 0 -> NaN -> centre tap only). It is not rkaiq-exact.
 
 Usage:
-  python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR
+  python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR [--full-kernels]
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --dump-fix 70,400,1131
 """
 
@@ -669,10 +677,14 @@ def kind(mod, name):
 
 
 class Model:
-    def __init__(self, iq, snr):
+    def __init__(self, iq, snr, full_kernels=False):
         sc = scene(iq)
         self.p = {'ynr': ynr_init(sc['ynr_v3'], snr), 'cnr': cnr_init(sc['cnr_v2'], snr),
                   'sharp': sharp_init(sc['sharp_v4'], snr)}
+        if full_kernels:
+            # Not rkaiq-exact for this IQ: take rkaiq's kernel_sigma_enable 0
+            # path, i.e. the static kernel_para coefficient arrays.
+            self.p['sharp']['kernel_sigma_enable'] = 0
 
     def fix(self, mod, iso, width=0, height=0):
         p = self.p[mod]
@@ -695,15 +707,40 @@ def rnd(v):
     return int(math.floor(v + 0.5))
 
 
-def ipa_lerp(mod, a, b, ga, gb, g, renorm=False):
+def sharp_sigma_renorm(a, b, t, inv, sh):
+    """SHARP pbf/bf sigma_inv + sigma_shift between rows a and b, 0 < t < 1.
+
+    The registers are inv[i] = round(2^(shift+5) / sigma[i]) with
+    shift = floor(log2(floor(min sigma))) + 4 (sharp_fix_transfer_V4), so:
+      sigma_a[i] = 2^(shift_a+5) / inv_a[i], same for b (as doubles)
+      sigma[i]   = sigma_a[i] + t * (sigma_b[i] - sigma_a[i])
+      b0         = floor(log2(max(1, floor(min_i sigma[i]))))
+      shift      = clamp(b0 + 4, 0, 15)
+      inv[i]     = clamp(floor(2^(b0+9) / sigma[i] + 0.5), 0, 1023)
+    If any inv of either row is 0 it returns None (caller keeps the plain
+    inverse lerp and the nearer row's shift)."""
+    if min(a[inv]) <= 0 or min(b[inv]) <= 0:
+        return None
+    sig = [2.0 ** (a[sh] + 5) / x + t * (2.0 ** (b[sh] + 5) / y - 2.0 ** (a[sh] + 5) / x)
+           for x, y in zip(a[inv], b[inv])]
+    b0 = int(math.floor(math.log2(max(1, int(math.floor(min(sig)))))))
+    return clip(b0 + 4, 0, 15), [clip(rnd(2.0 ** (b0 + 9) / v), 0, 1023) for v in sig]
+
+
+def ipa_lerp(mod, a, b, ga, gb, g, renorm=True):
     """What the IPA computes between rows a (gain ga) and b (gain gb) at gain g.
 
-    renorm (SHARP only, info): instead of 1/lerp(1/a,1/b) on the raw
-    pbf/bf sigma_inv registers, go back to sigma = 2^(shift+5)/inv for each
-    row, lerp sigma, and recompute shift and inv from the interpolated
-    minimum sigma the way sharp_fix_transfer_V4 does.
+    At (or outside) a row gain the row itself is used unchanged. In between:
+    'lin' fields lerp, round half up, clamp; 'inv' fields 1/lerp(1/a,1/b);
+    'disc' fields from the nearer row (a if t <= 0.5). For SHARP the
+    pbf/bf sigma_inv and sigma_shift then use sharp_sigma_renorm()
+    (renorm=False gives the plain plan-2.4 rule, for the report only).
     """
     t = (g - ga) / (gb - ga)
+    if t <= 0:
+        return dict(a)
+    if t >= 1:
+        return dict(b)
     near = a if t <= 0.5 else b
     out = {}
     for n in a:
@@ -725,13 +762,9 @@ def ipa_lerp(mod, a, b, ga, gb, g, renorm=False):
     if renorm and mod == 'sharp':
         for pre in ('pbf', 'bf'):
             inv, sh = pre + '_sigma_inv', pre + '_sigma_shift'
-            if min(a[inv]) <= 0 or min(b[inv]) <= 0:
-                continue
-            sig = [(1 - t) * 2.0 ** (a[sh] + 5) / x + t * 2.0 ** (b[sh] + 5) / y
-                   for x, y in zip(a[inv], b[inv])]
-            b0 = int(math.floor(math.log2(max(1, int(math.floor(min(sig)))))))
-            out[sh] = clip(b0 + 4, 0, 15)
-            out[inv] = [clip(rnd(2.0 ** (b0 + 9) / v), 0, 1023) for v in sig]
+            r = sharp_sigma_renorm(a, b, t, inv, sh)
+            if r is not None:
+                out[sh], out[inv] = r
     return out
 
 
@@ -755,14 +788,17 @@ def compare(mod, ipa, rk):
     return worst, fails
 
 
+ISO_PER_GAIN = 50   # rkaiq: ISO = again x dgain x 50
+
+
 def gain_mid_iso(ga, gb):
-    return int(round(math.sqrt(ga * gb) * 100))
+    return int(round(math.sqrt(ga * gb) * ISO_PER_GAIN))
 
 
 def build_tables(model, fields, iq_isos, max_gain, report):
     tables = {}
     for mod in ('ynr', 'cnr', 'sharp'):
-        isos = [i for i in iq_isos if i / 100.0 <= max_gain + 1e-9]
+        isos = [i for i in iq_isos if i / ISO_PER_GAIN <= max_gain + 1e-9]
         rows = [(iso, model.row(mod, iso, fields[mod])) for iso in isos]
         report.append('')
         report.append('== %s (%s), %d IQ rows ISO %d..%d' % (ALGO[mod], IQKEY[mod], len(rows),
@@ -772,9 +808,9 @@ def build_tables(model, fields, iq_isos, max_gain, report):
         final = []
         for (ia, a), (ib, b) in zip(rows, rows[1:]):
             final.append((ia, a))
-            ga, gb = ia / 100.0, ib / 100.0
+            ga, gb = ia / ISO_PER_GAIN, ib / ISO_PER_GAIN
             im = gain_mid_iso(ga, gb)
-            gm = im / 100.0
+            gm = im / ISO_PER_GAIN
             rk = model.row(mod, im, fields[mod])
             ipa = ipa_lerp(mod, a, b, ga, gb, gm)
             worst, fails = compare(mod, ipa, rk)
@@ -784,29 +820,26 @@ def build_tables(model, fields, iq_isos, max_gain, report):
             report.append(line)
             for f in fails:
                 report.append('        fail %-22s ipa %5d rk %5d err %4d tol %5.1f' % (f[0], f[1], f[2], f[3], f[4]))
-            if mod == 'sharp' and fails:
-                ipa2 = ipa_lerp(mod, a, b, ga, gb, gm, renorm=True)
+            if mod == 'sharp':
+                ipa2 = ipa_lerp(mod, a, b, ga, gb, gm, renorm=False)
                 w2, f2 = compare(mod, ipa2, rk)
-                report.append('        info: renormalised sigma lerp (sigma = 2^(shift+5)/inv, shift recomputed): worst %s err %d tol %.1f, %d fails' % (
+                report.append('        info: plain 1/lerp(1/a,1/b) on raw sigma_inv (not used): worst %s err %d tol %.1f, %d fails' % (
                     w2[0], w2[1], w2[2], len(f2)))
             if fails:
                 added.append(im)
                 final.append((im, rk))
                 # one level only: re-check both halves, report, do not insert again
                 for (ja, ra), (jb, rb) in (((ia, a), (im, rk)), ((im, rk), (ib, b))):
-                    h = gain_mid_iso(ja / 100.0, jb / 100.0)
+                    G = float(ISO_PER_GAIN)
+                    h = gain_mid_iso(ja / G, jb / G)
                     rh = model.row(mod, h, fields[mod])
-                    ih = ipa_lerp(mod, ra, rb, ja / 100.0, jb / 100.0, h / 100.0)
+                    ih = ipa_lerp(mod, ra, rb, ja / G, jb / G, h / G)
                     w, ff = compare(mod, ih, rh)
-                    report.append('        recheck %7.2f..%-7.2f mid %7.2f: worst %-22s err %4d tol %5.1f  %s' % (
-                        ja / 100.0, jb / 100.0, h / 100.0, w[0], w[1], w[2],
+                    report.append('        recheck %7.2f..%-7.2f mid %7.2f (ISO %5d): worst %-22s ipa %5d rk %5d err %4d tol %5.1f  %s' % (
+                        ja / G, jb / G, h / G, h, w[0], w[3], w[4], w[1], w[2],
                         ('RESIDUAL %d fails' % len(ff)) if ff else 'ok'))
-                    if ff and mod == 'sharp':
-                        ih2 = ipa_lerp(mod, ra, rb, ja / 100.0, jb / 100.0, h / 100.0, renorm=True)
-                        w2, f2 = compare(mod, ih2, rh)
-                        report.append('          info: renormalised: worst %s err %d, %d fails' % (w2[0], w2[1], len(f2)))
         final.append(rows[-1])
-        report.append('   rows added: %s' % (', '.join('gain %.2f (ISO %d)' % (i / 100.0, i) for i in added) or 'none'))
+        report.append('   rows added: %s' % (', '.join('gain %s (ISO %d)' % (gfmt(i / ISO_PER_GAIN), i) for i in added) or 'none'))
         tables[mod] = final
     return tables
 
@@ -837,41 +870,48 @@ def emit_yaml(mod, rows, fields, meta):
     L.append('# rkaiq module: %s, %s' % (IQKEY[mod], meta['funcs'][mod]))
     L.append('# rkaiq Setting: ' + SETTING_NOTE.replace('\n', '\n#   '))
     L.append('# Rows are register values (rkisp2-config.h struct %s, camelCase),' % STRUCTS[mod])
-    L.append('#   keyed by gain, ISO = gain x 100 (the IPA convention). Note: rkaiq')
-    L.append('#   itself computes ISO = again x dgain x 50, so it would use the ISO 100 row')
-    L.append('#   at gain 2.0; this table puts that row at gain 1.0 on purpose (plan 2.4).')
+    L.append('#   keyed by sensor gain (again x dgain) with rkaiq\'s own mapping ISO = gain x 50,')
+    L.append('#   so gain = ISO / 50. The IPA uses the measured sensor gain as is.')
     L.append('#   Rows cover gain %s..%s; the IPA holds the first/last row outside.' % (meta['gmin'], meta['gmax']))
-    L.append('# Interpolation (IPA): linear in gain between rows, round, clamp to the field width.')
-    if inv:
+    L.append('# Interpolation (IPA): at a row gain the row is used unchanged. Between rows a, b')
+    L.append('#   with t = (g - ga) / (gb - ga): linear fields round(a + t (b - a)) (half up),')
+    L.append('#   clamped to the field range.')
+    if mod == 'sharp':
+        L.append('#   pbfSigmaInv/pbfSigmaShift and bfSigmaInv/bfSigmaShift (renormalised sigma rule,')
+        L.append('#   as sharp_fix_transfer_V4; doubles): sigma_a[i] = 2^(shift_a + 5) / inv_a[i],')
+        L.append('#     same for b; sigma[i] = sigma_a[i] + t (sigma_b[i] - sigma_a[i]);')
+        L.append('#     b0 = floor(log2(max(1, floor(min_i sigma[i])))); shift = clamp(b0 + 4, 0, 15);')
+        L.append('#     inv[i] = clamp(floor(2^(b0 + 9) / sigma[i] + 0.5), 0, 1023).')
+        L.append('#     If an inv of either row is 0: 1/lerp(1/a, 1/b) and the nearer row\'s shift.')
+    elif inv:
         L.append('#   Inverse fields, stored in register units, interpolated as 1/lerp(1/a, 1/b):')
         L.append('#     ' + ', '.join(inv))
-    if mod == 'sharp':
-        L.append('#     Caution: pbfSigmaInv/bfSigmaInv are 2^(sigmaShift+5)/sigma and the shift')
-        L.append('#     changes between rows here, so 1/lerp(1/a, 1/b) on the raw registers is off')
-        L.append('#     by up to ~2x. Renormalise instead: sigma = 2^(shift+5)/inv per row, lerp')
-        L.append('#     sigma, b0 = floor(log2(floor(min sigma))), shift = b0 + 4,')
-        L.append('#     inv = round(2^(b0+9)/sigma); midpoint-report.txt checks both rules.')
     if disc:
         L.append('#   Discrete fields, taken from the nearer row (not interpolated):')
         L.append('#     ' + ', '.join(disc))
     added = [i for i, _ in rows if i not in meta['iq_isos']]
     if added:
         L.append('# Midpoint rows added by the converter check: %s.' % ', '.join(
-            'gain %s' % gfmt(i / 100.0) for i in added))
+            'gain %s' % gfmt(i / ISO_PER_GAIN) for i in added))
     if mod == 'ynr':
         L.append('# Not stored, computed in configure() from the sensor size: rnrCenterH/V = w/2, h/2,')
         L.append('#   rnrMaxR (float-exponent of 16/(w^2+h^2)), localGainscale = 0x80, frameFullSize = 0.')
     if mod == 'sharp':
         L.append('# controls::Sharpness scales sharpRatio and clipHf.')
+        if meta['full_kernels']:
+            L.append('# KERNELS: --full-kernels. pbfCoef/bfCoef/gausCoef come from the IQ\'s static')
+            L.append('#   kernel_para coefficient arrays (rkaiq\'s kernel_sigma_enable 0 path). This is')
+            L.append('#   NOT what rkaiq programs for this IQ (see below); not rkaiq-exact.')
         L.append('# Note: the IQ sets kernel_sigma_enable 1 with every *_sigma 0, so rkaiq\'s')
         L.append('#   kernel math is 0/0 = NaN and the coefficients come out as pbfCoef/bfCoef')
-        L.append('#   [127,0,0], gausCoef [127,0,0,0,0,0] (centre tap only), reproduced as is.')
+        L.append('#   [127,0,0], gausCoef [127,0,0,0,0,0] (centre tap only). The default output')
+        L.append('#   reproduces that as is; --full-kernels is an opt-in, non-rkaiq alternative.')
     L.append('  - %s:%s# %s' % (ALGO[mod], ' ' * max(1, 30 - len(ALGO[mod])), BLOCK[mod]))
     if mod in ('ynr', 'cnr'):
         L.append('      hqStrength: 1.0')
     L.append('      rows:')
     for iso, r in rows:
-        gs = gfmt(iso / 100.0)
+        gs = gfmt(iso / ISO_PER_GAIN)
         L.append('        - gain: %s%s# ISO %d%s' % (gs, ' ' * max(1, 18 - len(gs)), iso,
                                                   ' (midpoint row)' if iso not in meta['iq_isos'] else ''))
         for n, _ in names:
@@ -893,14 +933,16 @@ def main():
     ap.add_argument('--uapi', default=default_uapi(), help='rkisp2-config.h (field names)')
     ap.add_argument('--out', help='output dir for the yaml snippets and midpoint-report.txt')
     ap.add_argument('--snr', default='LSNR', help='Setting SNR_Mode (default LSNR, see header)')
-    ap.add_argument('--max-gain', type=float, default=128.0)
+    ap.add_argument('--max-gain', type=float, default=256.0, help='last row gain (ISO / 50)')
+    ap.add_argument('--full-kernels', action='store_true',
+                    help='SHARP kernels from the IQ static coefficient arrays (not rkaiq-exact)')
     ap.add_argument('--dump-fix', help='comma-separated ISOs: print the rkaiq fix structs as json')
     ap.add_argument('--size', default='0x0', help='WxH for the frame-size fields in --dump-fix')
     a = ap.parse_args()
 
     raw = open(a.iq, 'rb').read()
     iq = json.loads(raw)
-    model = Model(iq, a.snr)
+    model = Model(iq, a.snr, a.full_kernels)
 
     if a.dump_fix:
         w, h = (int(v) for v in a.size.lower().split('x'))
@@ -933,14 +975,19 @@ def main():
     report = ['rkaiq-iq-to-yaml midpoint-error report',
               'IQ: %s (sha256 %s)' % (os.path.basename(a.iq), hashlib.sha256(raw).hexdigest()),
               'Setting: %s' % a.snr,
+              'Gain mapping: rkaiq ISO = again x dgain x 50, so row gain = ISO / 50.',
+              'Kernels: %s' % ('--full-kernels (IQ static kernel_para arrays, NOT rkaiq-exact)'
+                               if a.full_kernels else 'rkaiq-exact (centre tap only for this IQ)'),
               'IPA model: linear in gain between rows (round half up, clamp); inverse fields',
-              '  1/lerp(1/a,1/b); discrete fields from the nearer row. Checked at the geometric',
-              '  mean gain of each row pair against rkaiq select_params_by_ISO + fix_transfer',
-              '  at ISO = round(100 x gain), strength 1.0.']
+              '  1/lerp(1/a,1/b); discrete fields from the nearer row; SHARP pbf/bf sigma_inv',
+              '  and sigma_shift by the renormalised sigma-domain rule (yaml header). Checked',
+              '  at the geometric mean gain of each row pair against rkaiq',
+              '  select_params_by_ISO + fix_transfer at ISO = round(50 x gain), strength 1.0.']
     tables = build_tables(model, fields, iq_isos, a.max_gain, report)
     os.makedirs(a.out, exist_ok=True)
     meta = {'iq_name': os.path.basename(a.iq), 'sha256': hashlib.sha256(raw).hexdigest(),
-            'gmin': '%g' % (iq_isos[0] / 100.0), 'gmax': '%g' % a.max_gain, 'iq_isos': set(iq_isos),
+            'gmin': '%g' % (iq_isos[0] / ISO_PER_GAIN), 'gmax': '%g' % a.max_gain, 'iq_isos': set(iq_isos),
+            'full_kernels': a.full_kernels,
             'funcs': {'ynr': 'ynr_select_params_by_ISO_V3 + ynr_fix_transfer_V3',
                       'cnr': 'cnr_select_params_by_ISO_V2 + cnr_fix_transfer_V2',
                       'sharp': 'sharp_select_params_by_ISO_V4 + sharp_fix_transfer_V4'}}
