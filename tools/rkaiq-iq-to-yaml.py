@@ -55,12 +55,24 @@ Every IQ table of the three is keyed by EnvLv; a row that is not flat is
 refused unless --envlv X gives rkaiq's interpolation point. An IQ without one
 of the three sections is refused. MLut3D is never imported.
 
+--af (stage 8) instead reads af_v30.TuningPara.meascfg_tbl[0] and writes af.yaml,
+the Af `measure:` register values (struct rkisp2_params_af, camelCase; the
+windows are the IPA's): gamma, afmThres, h/v_fv_thresh, highlit_thresh, the
+H1/H2 IIR (2 x 6), V1 IIR 9, V2 IIR 3, V1/V2 FIR 3, the LDG curves (lumth,
+gain, gslp), ldgEn and v1FirSel from the IQ, plus the constants of the phase 3
+fixture (rawafSel 0, numAfmWin 2, gamma/gaus/hiir/viir/accu8bit on, shifts) and
+aeMode 0 (AF-AE would steal RAWAE3 from Agc). --af-variant demo writes
+af-demo.yaml instead: the p3_af() values (Rockchip's rkisp_demo AF filters),
+the board-PASS fallback. The lens map, ranges and speeds are not in the IQ.
+
 Usage:
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR [--full-kernels]
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --dump-fix 70,400,1131
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --ae [--max-again 16]
   python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --tone [--drc-gain 2] [--envlv X]
+  python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --af [--af-variant iq|demo]
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest [--ae]
+  python3 -I tools/rkaiq-iq-to-yaml.py --selftest --af [--iq IQ.json]
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest --tone [--iq IQ.json --golden DIR]
 """
 
@@ -1792,7 +1804,260 @@ def tone_selftest(check, iq_path, golden):
         print('SKIP IQ and golden checks (give --iq IQ.json [--golden DIR])')
 
 
-def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None):
+# ---------------------------------------------------------------------------
+# Af (stage 8): af_v30.TuningPara.meascfg_tbl[0] -> struct rkisp2_params_af
+# ---------------------------------------------------------------------------
+
+AF_FIELDS = ('gamma_y', 'afm_thres', 'h_fv_thresh', 'v_fv_thresh', 'highlit_thresh',
+             'h1iir1_coe', 'h1iir2_coe', 'h2iir1_coe', 'h2iir2_coe', 'v1iir_coe', 'v2iir_coe',
+             'v1fir_coe', 'v2fir_coe', 'curve_h', 'curve_v', 'rawaf_sel', 'num_afm_win',
+             'gamma_en', 'gaus_en', 'v1_fir_sel', 'hiir_en', 'viir_en', 'accu_8bit_mode',
+             'ldg_en', 'h1_fv_mode', 'h2_fv_mode', 'v1_fv_mode', 'v2_fv_mode', 'ae_mode',
+             'y_mode', 'afm_var_shift', 'lum_var_shift', 'h1iir_var_shift', 'h2iir_var_shift',
+             'v1iir_var_shift', 'v2iir_var_shift')
+AF_LEN = {'gamma_y': 17, 'h1iir1_coe': 6, 'h1iir2_coe': 6, 'h2iir1_coe': 6, 'h2iir2_coe': 6,
+          'v1iir_coe': 9, 'v2iir_coe': 3, 'v1fir_coe': 3, 'v2fir_coe': 3, 'curve_h': 6,
+          'curve_v': 6, 'afm_var_shift': 2, 'lum_var_shift': 2}
+AF_COE = ('h1iir1_coe', 'h1iir2_coe', 'h2iir1_coe', 'h2iir2_coe', 'v1iir_coe', 'v2iir_coe',
+          'v1fir_coe', 'v2fir_coe')
+# Constants of the phase 3 fixture p3_af() (Rockchip's rkisp_demo AF), shared by both variants.
+AF_CONST = {'rawaf_sel': 0, 'num_afm_win': 2, 'gamma_en': 1, 'gaus_en': 1, 'hiir_en': 1,
+            'viir_en': 1, 'accu_8bit_mode': 1, 'h1_fv_mode': 0, 'h2_fv_mode': 0, 'ae_mode': 0,
+            'y_mode': 0, 'afm_var_shift': [0, 1], 'lum_var_shift': [0, 1], 'h1iir_var_shift': 1,
+            'h2iir_var_shift': 1, 'v1iir_var_shift': 1, 'v2iir_var_shift': 1}
+# p3_af(fix2 = 0) from tools/isp30-fixtures/phase3/fixtures/phase3-blocks.h
+# (windows left out: the IPA computes them).
+AF_DEMO = dict(AF_CONST, **{
+    'gamma_y': [0, 45, 108, 179, 245, 344, 409, 459, 500, 567, 622, 676, 759, 833, 896, 962,
+                1023],
+    'afm_thres': 4, 'h_fv_thresh': 0, 'v_fv_thresh': 0, 'highlit_thresh': 912,
+    'h1iir1_coe': [203, 811, -375, 673, 0, -673], 'h1iir2_coe': [31, 945, -448, 323, 0, -323],
+    'h2iir1_coe': [512, 557, -276, 460, 0, -460], 'h2iir2_coe': [100, 870, -399, 191, 0, -191],
+    'v1iir_coe': [0, 503, 0, 0, 8, 0, 0, 9, 0], 'v2iir_coe': [483, 28, 28],
+    'v1fir_coe': [-1997, 0, 1997], 'v2fir_coe': [-1186, 0, 1186],
+    'curve_h': [64, 28, (255 - 28) * 255 // 45, 185, 8, (255 - 8) * 255 // 45],
+    'curve_v': [64, 28, (255 - 28) * 255 // 45, 185, 8, (255 - 8) * 255 // 45],
+    'v1_fir_sel': 1, 'ldg_en': 0, 'v1_fv_mode': 0, 'v2_fv_mode': 0})
+
+
+def af_tbl(iq):
+    try:
+        return scene(iq)['af_v30']['TuningPara']['meascfg_tbl'][0]
+    except (KeyError, IndexError, TypeError):
+        sys.exit('--af: IQ has no scene_isp30.af_v30.TuningPara.meascfg_tbl[0]')
+
+
+def af_regs(t):
+    """meascfg_tbl[0] -> register values (rkaiq's contrast-AF config for ISP30)."""
+    def need(k):
+        if k not in t:
+            sys.exit('--af: meascfg_tbl[0] has no %s' % k)
+        return t[k]
+    r = dict(AF_CONST)
+    r['gamma_y'] = [int(v) for v in need('gammaY')]
+    for k_iq, k in (('afmThres', 'afm_thres'), ('h_fv_thresh', 'h_fv_thresh'),
+                    ('v_fv_thresh', 'v_fv_thresh'), ('highlit_thresh', 'highlit_thresh')):
+        r[k] = int(need(k_iq))
+    for k_iq, k in (('h1_iir1_coe', 'h1iir1_coe'), ('h1_iir2_coe', 'h1iir2_coe'),
+                    ('h2_iir1_coe', 'h2iir1_coe'), ('h2_iir2_coe', 'h2iir2_coe'),
+                    ('v1_iir_coe', 'v1iir_coe'), ('v2_iir_coe', 'v2iir_coe'),
+                    ('v1_fir_coe', 'v1fir_coe'), ('v2_fir_coe', 'v2fir_coe')):
+        r[k] = [int(v) for v in need(k_iq)]
+    # LDG curve registers: lumth | gain << 8 | gslp << 16 (ho = horizontal, ve = vertical)
+    for k, pre in (('curve_h', 'ho'), ('curve_v', 've')):
+        r[k] = []
+        for sfx in ('l', 'h'):
+            r[k] += [int(need('%s_ldg_lumth_%s' % (pre, sfx))),
+                     int(need('%s_ldg_gain_%s' % (pre, sfx))),
+                     int(need('%s_ldg_gslp_%s' % (pre, sfx)))]
+    r['ldg_en'] = int(need('ldg_en'))
+    r['v1_fir_sel'] = int(need('v1_fir_sel'))
+    r['v1_fv_mode'] = int(need('v1fv_reliable'))
+    r['v2_fv_mode'] = int(need('v2fv_reliable'))
+    af_check(r)
+    return r
+
+
+def af_check(r):
+    for n in AF_FIELDS:
+        if n not in r:
+            sys.exit('--af: field %s missing' % n)
+        if n in AF_LEN and (not isinstance(r[n], list) or len(r[n]) != AF_LEN[n]):
+            sys.exit('--af: %s needs %d values' % (n, AF_LEN[n]))
+    if any(not 0 <= v <= 1023 for v in r['gamma_y']):
+        sys.exit('--af: gammaY outside 0..1023')
+    for n in AF_COE:
+        if any(not -2047 <= v <= 2047 for v in r[n]):
+            sys.exit('--af: %s outside the 12-bit range -2047..2047' % n)
+    for n in ('afm_thres', 'h_fv_thresh', 'v_fv_thresh', 'highlit_thresh'):
+        if not 0 <= r[n] <= 65535:
+            sys.exit('--af: %s outside 0..65535' % n)
+    for n in ('curve_h', 'curve_v'):
+        for i in range(0, 6, 3):
+            lu, g, sl = r[n][i:i + 3]
+            if not (0 <= lu <= 255 and 0 <= g <= 255 and 0 <= sl <= 65535):
+                sys.exit('--af: %s outside lumth/gain 8 bit, gslp 16 bit' % n)
+    if r['ae_mode'] != 0:
+        sys.exit('--af: aeMode must stay 0 (AF-AE steals RAWAE3 from Agc)')
+
+
+def af_emit_yaml(r, variant, meta):
+    L = ['# Generated by tools/rkaiq-iq-to-yaml.py --af (rk3588-cameras). Do not edit by hand.',
+         '# Source IQ: %s' % meta['iq_name'],
+         '#   sha256 %s' % meta['sha256'],
+         '# Af measure, RAWAF (struct rkisp2_params_af, camelCase), variant %s' % variant]
+    if variant == 'demo':
+        L += ['#   demo: phase 3 p3_af() values (Rockchip rkisp_demo AF filters, ldgEn 0,',
+              '#     thresholds 0), the board-PASS fallback. Not from the IQ.']
+    else:
+        L += ['#   rkaiq: scene_isp30.af_v30.TuningPara.meascfg_tbl[0] (contrast AF, ISP30).']
+    L += ['#   curveH/curveV: lumth, gain, gslp of the low and the high luma point.',
+          '#   Not stored: the windows (the IPA: window A = the sink minus 16 px, window B =',
+          '#   the metering ROI). aeMode 0: AF-AE would steal RAWAE3 from Agc.',
+          '#   Lens map, ranges, speeds, settleUs are not in the IQ (separate Af keys).',
+          '  - Af:                            # RAWAF',
+          '      measure:']
+    for n in AF_FIELDS:
+        L.append('        %s: %s' % (camel(n), yfmt(r[n])))
+    return '\n'.join(L) + '\n'
+
+
+def af_write(iq, raw, iq_path, out_dir, variant):
+    meta = {'iq_name': os.path.basename(iq_path), 'sha256': hashlib.sha256(raw).hexdigest()}
+    r = AF_DEMO if variant == 'demo' else af_regs(af_tbl(iq))
+    fn = 'af-demo.yaml' if variant == 'demo' else 'af.yaml'
+    txt = af_emit_yaml(r, variant, meta)
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, fn), 'w') as f:
+        f.write(txt)
+    return fn, txt
+
+
+# IQ numbers for --af --selftest (IQ sha256 405f0369..., meascfg_tbl[0]).
+AF_ST_TBL = {
+    'tbl_idx': 0, 'afmThres': 4,
+    'gammaY': [0, 45, 108, 179, 245, 344, 409, 459, 500, 567, 622, 676, 759, 833, 896, 962, 1023],
+    'v1fv_reliable': 0, 'v2fv_reliable': 0, 'v1_fir_sel': 1,
+    'v1_iir_coe': [0, 503, 0, 0, 8, 0, 0, 9, 0], 'v1_fir_coe': [-480, 0, 480],
+    'v2_iir_coe': [-281, 653, 167], 'v2_fir_coe': [-353, 0, 353],
+    'h1_iir1_coe': [205, 713, -328, 566, 0, -566], 'h1_iir2_coe': [37, 920, -429, 581, 0, -581],
+    'h2_iir1_coe': [268, 538, -305, 449, 0, -449], 'h2_iir2_coe': [79, 821, -388, 410, 0, -410],
+    'ldg_en': 1,
+    've_ldg_lumth_l': 64, 've_ldg_gain_l': 28, 've_ldg_gslp_l': 1286,
+    've_ldg_lumth_h': 185, 've_ldg_gain_h': 8, 've_ldg_gslp_h': 1400,
+    'ho_ldg_lumth_l': 64, 'ho_ldg_gain_l': 28, 'ho_ldg_gslp_l': 1286,
+    'ho_ldg_lumth_h': 185, 'ho_ldg_gain_h': 8, 'ho_ldg_gslp_h': 1400,
+    'v_fv_thresh': 32, 'h_fv_thresh': 32, 'highlit_thresh': 912}
+
+
+def af_fixture_dump():
+    """Build the real p3_af() with cc and return its fields as a dict, or None if it cannot
+    be built here (no cc, or no linux/ headers, e.g. on macOS)."""
+    import subprocess
+    import tempfile
+    here = os.path.dirname(os.path.abspath(__file__))
+    inc = os.path.join(here, 'isp30-fixtures', 'phase3', 'fixtures')
+    uapi = os.path.join(here, 'isp30-fixtures', 'phase6', 'uapi')
+    if not os.path.exists(os.path.join(inc, 'phase3-blocks.h')):
+        return None
+    body = []
+    for n in AF_FIELDS:
+        if n in ('curve_h', 'curve_v'):
+            body.append('printf("%s="); for (i = 0; i < 2; i++) printf("%%s%%d,%%d,%%d", i ? "," : "", '
+                        '(int)b->%s[i].lumth, (int)b->%s[i].gain, (int)b->%s[i].gslp); printf("\\n");'
+                        % (n, n, n, n))
+        elif n in AF_LEN:
+            body.append('printf("%s="); for (i = 0; i < %d; i++) printf("%%s%%d", i ? "," : "", '
+                        '(int)b->%s[i]); printf("\\n");' % (n, AF_LEN[n], n))
+        else:
+            body.append('printf("%s=%%d\\n", (int)b->%s);' % (n, n))
+    src = ('#include <stdio.h>\n#include <linux/types.h>\n'
+           '#include <linux/media/v4l2-isp.h>\n#include <linux/media/rockchip/rkisp2-config.h>\n'
+           '#include "phase3-blocks.h"\nint main(void) { static union p3_block u; int i;\n'
+           'struct rkisp2_params_af *b = &u.af;\np3_af(b, 0, 1920, 1080);\n' +
+           '\n'.join(body) + '\nreturn 0; }\n')
+    with tempfile.TemporaryDirectory() as d:
+        c = os.path.join(d, 'dump.c')
+        with open(c, 'w') as f:
+            f.write(src)
+        try:
+            subprocess.run([os.environ.get('CC', 'cc'), '-w', '-I' + uapi, '-I' + inc, '-o',
+                            os.path.join(d, 'dump'), c], check=True, capture_output=True)
+            out = subprocess.run([os.path.join(d, 'dump')], check=True, capture_output=True,
+                                 text=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    res = {}
+    for line in out.splitlines():
+        k, v = line.split('=', 1)
+        vals = [int(x) for x in v.split(',')]
+        res[k] = vals if k in AF_LEN else vals[0]
+    return res
+
+
+def af_selftest(check, iq_path):
+    r = af_regs(AF_ST_TBL)
+    check('IQ: gamma 17 points, 0 .. 1023', len(r['gamma_y']) == 17 and r['gamma_y'][0] == 0 and
+          r['gamma_y'][16] == 1023 and r['gamma_y'][5] == 344)
+    check('IQ: afmThres 4, h/v_fv_thresh 32/32, highlit 912',
+          (r['afm_thres'], r['h_fv_thresh'], r['v_fv_thresh'], r['highlit_thresh']) ==
+          (4, 32, 32, 912))
+    check('IQ: H1 IIR1/IIR2 205,713,-328,566,0,-566 / 37,920,-429,581,0,-581',
+          r['h1iir1_coe'] == [205, 713, -328, 566, 0, -566] and
+          r['h1iir2_coe'] == [37, 920, -429, 581, 0, -581])
+    check('IQ: H2 IIR1/IIR2 268,538,-305,449,0,-449 / 79,821,-388,410,0,-410',
+          r['h2iir1_coe'] == [268, 538, -305, 449, 0, -449] and
+          r['h2iir2_coe'] == [79, 821, -388, 410, 0, -410])
+    check('IQ: V1 IIR 9 taps (503, 8, 9 at 1, 4, 7), V2 IIR -281,653,167',
+          r['v1iir_coe'] == [0, 503, 0, 0, 8, 0, 0, 9, 0] and r['v2iir_coe'] == [-281, 653, 167])
+    check('IQ: V1 FIR -480,0,480, V2 FIR -353,0,353',
+          r['v1fir_coe'] == [-480, 0, 480] and r['v2fir_coe'] == [-353, 0, 353])
+    check('IQ: LDG curves 64,28,1286 / 185,8,1400 (H and V)',
+          r['curve_h'] == [64, 28, 1286, 185, 8, 1400] and r['curve_v'] == r['curve_h'])
+    check('IQ: ldgEn 1, v1FirSel 1, v1/v2FvMode 0 (fv_reliable 0), h1/h2FvMode 0',
+          (r['ldg_en'], r['v1_fir_sel'], r['v1_fv_mode'], r['v2_fv_mode'], r['h1_fv_mode'],
+           r['h2_fv_mode']) == (1, 1, 0, 0, 0, 0))
+    check('constants: rawafSel 0, 2 windows, gamma/gaus/hiir/viir/accu8 on, aeMode 0, yMode 0',
+          (r['rawaf_sel'], r['num_afm_win'], r['gamma_en'], r['gaus_en'], r['hiir_en'],
+           r['viir_en'], r['accu_8bit_mode'], r['ae_mode'], r['y_mode']) ==
+          (0, 2, 1, 1, 1, 1, 1, 0, 0))
+    check('constants: shifts afm 0,1 lum 0,1, h1/h2/v1/v2 iir 1',
+          (r['afm_var_shift'], r['lum_var_shift'], r['h1iir_var_shift'], r['h2iir_var_shift'],
+           r['v1iir_var_shift'], r['v2iir_var_shift']) == ([0, 1], [0, 1], 1, 1, 1, 1))
+    meta = {'iq_name': 'x', 'sha256': '0'}
+    txt = af_emit_yaml(r, 'iq', meta)
+    keys = [l.split(':')[0] for l in txt.splitlines() if l.startswith('        ')]
+    check('yaml: Af / measure, one camelCase key per field',
+          '  - Af:' in txt and '      measure:' in txt and len(keys) == len(AF_FIELDS) and
+          '        accu8bitMode: 1' in txt and '        curveH: [ 64, 28, 1286, 185, 8, 1400 ]' in txt)
+    check('demo yaml keys == iq yaml keys', keys == [
+        l.split(':')[0] for l in af_emit_yaml(AF_DEMO, 'demo', meta).splitlines()
+        if l.startswith('        ')])
+    try:
+        af_check(AF_DEMO)
+        check('demo passes the range checks', True)
+    except SystemExit:
+        check('demo passes the range checks', False)
+    for name, bad in (('a coefficient outside 12 bit', dict(AF_ST_TBL, h1_iir1_coe=[2048, 0, 0, 0, 0, 0])),
+                      ('a missing field', {k: v for k, v in AF_ST_TBL.items() if k != 'gammaY'})):
+        try:
+            af_regs(bad)
+            check('refuses ' + name, False)
+        except SystemExit:
+            check('refuses ' + name, True)
+    fx = af_fixture_dump()
+    if fx is None:
+        print('SKIP demo == p3_af() (no cc / linux headers here; run on the Linux VM)')
+    else:
+        diff = [n for n in AF_FIELDS if fx.get(n) != AF_DEMO[n]]
+        check('demo variant == phase3-blocks.h p3_af(fix2 = 0), %d fields%s'
+              % (len(AF_FIELDS), ' DIFF ' + ','.join(diff) if diff else ''), not diff)
+    if iq_path:
+        check('IQ file: meascfg_tbl[0] gives the embedded values',
+              af_regs(af_tbl(json.load(open(iq_path)))) == r)
+
+
+def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None, af_mode=False):
     fails = []
 
     def check(name, ok):
@@ -1844,6 +2109,9 @@ def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None):
     if tone_mode:
         tone_selftest(check, iq_path, golden)
 
+    if af_mode:
+        af_selftest(check, iq_path)
+
     print('SELFTEST %s (%d failed)' % ('FAIL' if fails else 'PASS', len(fails)))
     return 1 if fails else 0
 
@@ -1875,20 +2143,34 @@ def main():
                     help='--tone: DrcGain of the opt-in drc-on.yaml (rkaiq range 1..8)')
     ap.add_argument('--envlv', type=float, default=None,
                     help='--tone: EnvLv (0..1) for IQ rows that are not flat (refused otherwise)')
+    ap.add_argument('--af', action='store_true',
+                    help='Af: write af.yaml (the Af measure register values) instead')
+    ap.add_argument('--af-variant', choices=('iq', 'demo'), default='iq',
+                    help='--af: iq (default, meascfg_tbl[0]) or demo (p3_af fallback, af-demo.yaml)')
     ap.add_argument('--golden', help='--tone --selftest: dir of the stage-5/--ae outputs to diff')
     ap.add_argument('--selftest', action='store_true',
                     help='offline checks (add --ae for AE, --tone [--iq IQ --golden DIR] for tone)')
     a = ap.parse_args()
 
-    if a.ae and a.tone:
-        ap.error('--ae and --tone are separate runs')
+    if sum((a.ae, a.tone, a.af)) > 1:
+        ap.error('--ae, --tone and --af are separate runs')
     if a.selftest:
-        return selftest(a.ae, a.tone, a.iq if a.tone else None, a.golden)
+        return selftest(a.ae, a.tone, a.iq if (a.tone or a.af) else None, a.golden, a.af)
     if not a.iq:
         ap.error('--iq is required')
 
     raw = open(a.iq, 'rb').read()
     iq = json.loads(raw)
+
+    if a.af:
+        if not a.out:
+            ap.error('--out is required with --af')
+        fn, txt = af_write(iq, raw, a.iq, a.out, a.af_variant)
+        print('Af %s: %d register fields from %s' % (
+            a.af_variant, len(AF_FIELDS),
+            'p3_af()' if a.af_variant == 'demo' else 'scene_isp30.af_v30 meascfg_tbl[0]'))
+        print('wrote %s' % os.path.join(a.out, fn))
+        return 0
 
     if a.tone:
         if not a.out:
