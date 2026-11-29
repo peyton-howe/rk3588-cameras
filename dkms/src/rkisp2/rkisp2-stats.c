@@ -6,7 +6,9 @@
  * Copyright (C) 2026 Ideas on Board Oy.
  */
 
+#include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
 
 #include <media/v4l2-common.h>
 #include <media/v4l2-event.h>
@@ -18,6 +20,70 @@
 #include "rkisp2-common.h"
 
 #define RKISP2_STATS_DEV_NAME	RKISP2_DRIVER_NAME "_stats"
+
+/*
+ * TEMPORARY (stage 8 V8 cost measurement, stage8-r1-triage.md fix 7):
+ * rawaf_grid=N skips the 900 RAWAF grid RAM reads at frame end, keeping
+ * the window B sums, int_state and done; the grid cells are then all 0.
+ * Writable at runtime, latched per stats stream at stream on, so a stream
+ * never switches mid-way. Default Y, the normal behaviour.
+ */
+static bool rawaf_grid = true;
+module_param(rawaf_grid, bool, 0644);
+MODULE_PARM_DESC(rawaf_grid,
+		 "TEMPORARY: read the RAWAF 15x15 grid RAM at frame end, latched at stats stream on (default Y)");
+
+/*
+ * TEMPORARY: hard IRQ time of the ISP interrupt, of the frame end stats
+ * read and of the RAWAF read in it, since the last stats stream on (module
+ * wide, the last device streaming). Read-only, world readable:
+ * /sys/module/<module>/parameters/isr_time.
+ */
+struct rkisp2_isr_time {
+	u64 n, sum, max;
+};
+
+static struct rkisp2_isr_time rkisp2_isr_time[RKISP2_ISR_TIME_NUM];
+
+void rkisp2_isr_time_add(enum rkisp2_isr_time_id id, u64 ns)
+{
+	struct rkisp2_isr_time *t = &rkisp2_isr_time[id];
+
+	t->n++;
+	t->sum += ns;
+	if (ns > t->max)
+		t->max = ns;
+}
+
+static int rkisp2_isr_time_get(char *buf, const struct kernel_param *kp)
+{
+	static const char * const names[RKISP2_ISR_TIME_NUM] = {
+		[RKISP2_ISR_TIME_ISP] = "isp",
+		[RKISP2_ISR_TIME_EOF] = "eof",
+		[RKISP2_ISR_TIME_AF] = "af",
+	};
+	int len = 0;
+	unsigned int i;
+
+	for (i = 0; i < RKISP2_ISR_TIME_NUM; i++) {
+		u64 n = READ_ONCE(rkisp2_isr_time[i].n);
+		u64 sum = READ_ONCE(rkisp2_isr_time[i].sum);
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "%s n=%llu sum_ns=%llu avg_ns=%llu max_ns=%llu\n",
+				 names[i], n, sum, n ? div64_u64(sum, n) : 0,
+				 READ_ONCE(rkisp2_isr_time[i].max));
+	}
+	return len;
+}
+
+static const struct kernel_param_ops rkisp2_isr_time_ops = {
+	.get = rkisp2_isr_time_get,
+};
+
+module_param_cb(isr_time, &rkisp2_isr_time_ops, NULL, 0444);
+MODULE_PARM_DESC(isr_time,
+		 "TEMPORARY: ISP hard IRQ, frame end stats and RAWAF read times since the last stats stream on (read-only)");
 
 /*
  * Measure-done flag, bit 31 of the measurement engines' CTRL registers
@@ -179,6 +245,8 @@ static int rkisp2_stats_vb2_start_streaming(struct vb2_queue *vq, unsigned int c
 
 	stats->cur_buf = NULL;
 	stats->awb_window_offset = 0;
+	stats->rawaf_grid = READ_ONCE(rawaf_grid);
+	memset(rkisp2_isr_time, 0, sizeof(rkisp2_isr_time));
 
 	return 0;
 }
@@ -653,7 +721,7 @@ static void rkisp2_stats_get_ae_big(struct rkisp2_stats *stats, u32 status,
  * states are ORed and each grid cell is the sum of its two half cells.
  */
 static void rkisp2_stats_af_read(struct rkisp2_device *rkisp2,
-				 struct rkisp2_stats_af *af)
+				 struct rkisp2_stats_af *af, bool grid)
 {
 	struct v4l2_isp_block_header header = af->header;
 	unsigned int i, core, dst;
@@ -701,6 +769,7 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 	union rkisp2_stats_block *block;
 	unsigned int core;
 	u32 ctrl[2], done;
+	u64 t0;
 
 	if (!(rkisp2->params.meas_stats & RKISP2_MEAS_RAWAF))
 		return;
@@ -718,7 +787,9 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 	if (!done)
 		return;
 
-	rkisp2_stats_af_read(rkisp2, &block->af);
+	t0 = ktime_get_ns();
+	rkisp2_stats_af_read(rkisp2, &block->af, stats->rawaf_grid);
+	rkisp2_isr_time_add(RKISP2_ISR_TIME_AF, ktime_get_ns() - t0);
 
 	for (core = 0; core < rkisp2_num_cores(rkisp2); core++)
 		rkisp2_write_core(rkisp2, core, ISP3X_RAWAF_CTRL, ctrl[core]);
@@ -941,6 +1012,7 @@ irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats)
 	struct rkisp2_device *rkisp2 = stats->rkisp2;
 	unsigned int core, last = rkisp2_num_cores(rkisp2) - 1;
 	u32 ris[2], status;
+	u64 t0 = ktime_get_ns();
 
 	for (core = 0; core <= last; core++)
 		ris[core] = rkisp2_read_core(rkisp2, core, ISP_ISP3A_RIS);
@@ -956,6 +1028,7 @@ irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats)
 			rkisp2_write_core(rkisp2, core, ISP_ISP3A_ICR,
 					  ris[core]);
 
+	rkisp2_isr_time_add(RKISP2_ISR_TIME_EOF, ktime_get_ns() - t0);
 	return IRQ_HANDLED;
 }
 

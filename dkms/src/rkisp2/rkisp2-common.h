@@ -400,6 +400,8 @@ struct rkisp2_stats {
 	struct rkisp2_buffer *cur_buf;
 
 	unsigned int awb_window_offset;
+	/* TEMPORARY: rawaf_grid module param, latched at stream on. */
+	bool rawaf_grid;
 };
 
 /* A 3D LUT table buffer (see rkisp2_params_3dlut()). */
@@ -968,6 +970,16 @@ bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
+
+/* TEMPORARY: hard IRQ time counters (isr_time module param). */
+enum rkisp2_isr_time_id {
+	RKISP2_ISR_TIME_ISP,
+	RKISP2_ISR_TIME_EOF,
+	RKISP2_ISR_TIME_AF,
+	RKISP2_ISR_TIME_NUM,
+};
+
+void rkisp2_isr_time_add(enum rkisp2_isr_time_id id, u64 ns);
 
 /* register/unregisters functions of the entities */
 int rkisp2_capture_devs_register(struct rkisp2_device *rkisp2);

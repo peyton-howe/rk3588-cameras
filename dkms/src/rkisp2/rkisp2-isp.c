@@ -10,6 +10,7 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
@@ -1094,7 +1095,7 @@ static bool rkisp2_isp_isr_3a(struct rkisp2_device *rkisp2)
 	return true;
 }
 
-irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
+static irqreturn_t rkisp2_isp_isr_body(int irq, void *ctx)
 {
 	struct device *dev = ctx;
 	struct rkisp2_device *rkisp2 = dev_get_drvdata(dev);
@@ -1216,4 +1217,15 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 	}
 
 	return IRQ_HANDLED;
+}
+
+/* TEMPORARY: time the handled ISP interrupts (isr_time module param). */
+irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
+{
+	u64 t0 = ktime_get_ns();
+	irqreturn_t ret = rkisp2_isp_isr_body(irq, ctx);
+
+	if (ret == IRQ_HANDLED)
+		rkisp2_isr_time_add(RKISP2_ISR_TIME_ISP, ktime_get_ns() - t0);
+	return ret;
 }
