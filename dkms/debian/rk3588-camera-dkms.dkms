@@ -37,6 +37,12 @@ BUILT_MODULE_NAME[6]="imx477"
 BUILT_MODULE_LOCATION[6]="imx477"
 DEST_MODULE_LOCATION[6]="/updates/dkms"
 
+# Dongwoon DW9817 focus VCM of the Raspberry Pi Camera Module 3 (IMX708).
+# The in-tree dw9807-vcm has no DW9817 support; this is a separate module.
+BUILT_MODULE_NAME[7]="dw9817-vcm"
+BUILT_MODULE_LOCATION[7]="dw9817"
+DEST_MODULE_LOCATION[7]="/updates/dkms"
+
 # Rebuild the kernel's initrd so it does not keep a stale copy of a module this
 # package replaces. $kernelver is expanded by DKMS when it reads this file.
 POST_INSTALL="refresh-initramfs.sh $kernelver"

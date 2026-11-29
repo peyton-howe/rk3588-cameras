@@ -25,6 +25,7 @@ override_dh_auto_install:
 	cp -a src/imx415 $(DEST)/imx415
 	cp -a src/imx519 $(DEST)/imx519
 	cp -a src/imx477 $(DEST)/imx477
+	cp -a src/dw9817 $(DEST)/dw9817
 	# Working copy of dkms.conf next to sources (dh_dkms also installs one)
 	cp -a debian/rk3588-camera-dkms.dkms $(DEST)/dkms.conf
 	sed -i 's/#MODULE_VERSION#/$(VERSION)/' $(DEST)/dkms.conf
