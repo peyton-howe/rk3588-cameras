@@ -28,6 +28,16 @@
  *    the lens is ramped from the idle position.
  *  - System sleep uses pm_runtime_force_suspend/resume, so a runtime-
  *    suspended device does not disable its regulator twice.
+ *  - A FOCUS_ABSOLUTE set never ramps. As in the Raspberry Pi driver, a
+ *    move while the chip is awake is one DAC write: the caller (the libcamera
+ *    Af algorithm, maxSlew dioptres a frame) limits the step size. The
+ *    ramped moves that a set can start (from idle, on a wake from a focus
+ *    write; the first move after a wake in resume) run on a work item, in
+ *    DW9817_CTRL_STEPS steps 1 ms apart, towards the latest control value
+ *    (a newer set while it runs only changes the target). The Raspberry Pi
+ *    driver ramps those in the control set, and this port used to ramp every
+ *    move there, which stalled libcamera's frame loop. Runtime suspend and
+ *    remove stop the work before the park ramp.
  */
 
 #include <linux/delay.h>
@@ -36,6 +46,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 
@@ -89,6 +100,12 @@ struct dw9817_device {
 	/* The DAC registers read back what was written (checked on wake). */
 	bool readback;
 	bool readback_checked;
+	/*
+	 * ramp_work moves dac towards current_val in steps; set while it
+	 * should run, cleared (under lock) to stop it.
+	 */
+	struct work_struct ramp_work;
+	bool ramping;
 };
 
 static inline struct dw9817_device *sd_to_dw9817_vcm(struct v4l2_subdev *subdev)
@@ -209,8 +226,83 @@ static int dw9817_ramp(struct dw9817_device *dw9817_dev, int start, int end)
 	return ret;
 }
 
-/* Called with lock held. */
-static int dw9817_wake(struct dw9817_device *dw9817_dev)
+/* Called with lock held, once the lens has reached a ramp's target. */
+static void dw9817_check_readback(struct dw9817_device *dw9817_dev)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&dw9817_dev->sd);
+
+	/*
+	 * Reset detection relies on reading the DAC back. Use it only if the
+	 * chip returns the value just written.
+	 */
+	if (dw9817_dev->readback_checked)
+		return;
+
+	dw9817_dev->readback_checked = true;
+	dw9817_dev->readback = dw9817_read_dac(client) == dw9817_dev->dac;
+	dev_info(&client->dev, "DAC readback %s\n",
+		 dw9817_dev->readback ? "works" : "unavailable");
+}
+
+/* Called with lock held: ramp from dac to current_val on the work item. */
+static void dw9817_start_ramp(struct dw9817_device *dw9817_dev)
+{
+	dw9817_dev->ramping = true;
+	queue_work(system_highpri_wq, &dw9817_dev->ramp_work);
+}
+
+static void dw9817_ramp_work(struct work_struct *work)
+{
+	struct dw9817_device *dw9817_dev =
+		container_of(work, struct dw9817_device, ramp_work);
+	struct i2c_client *client = v4l2_get_subdevdata(&dw9817_dev->sd);
+	int end, val, ret;
+
+	while (true) {
+		mutex_lock(&dw9817_dev->lock);
+
+		/* Stopped by park, or a reset seen by the control path. */
+		if (!dw9817_dev->ramping || !dw9817_dev->active) {
+			dw9817_dev->ramping = false;
+			mutex_unlock(&dw9817_dev->lock);
+			return;
+		}
+
+		/* The latest control value is the target. */
+		end = dw9817_dev->current_val;
+		val = dw9817_dev->dac;
+		if (val < end)
+			val = min(val + DW9817_CTRL_STEPS, end);
+		else
+			val = max(val - DW9817_CTRL_STEPS, end);
+
+		ret = dw9817_set_dac(dw9817_dev, val);
+		if (ret) {
+			/* Wake again on the next focus write. */
+			dev_err_ratelimited(&client->dev, "%s I2C failure: %d",
+					    __func__, ret);
+			dw9817_dev->active = false;
+			dw9817_dev->ramping = false;
+		} else if (val == end) {
+			dw9817_check_readback(dw9817_dev);
+			dw9817_dev->ramping = false;
+		}
+
+		if (!dw9817_dev->ramping) {
+			mutex_unlock(&dw9817_dev->lock);
+			return;
+		}
+
+		mutex_unlock(&dw9817_dev->lock);
+		usleep_range(DW9817_CTRL_DELAY_US, DW9817_CTRL_DELAY_US + 10);
+	}
+}
+
+/*
+ * Called with lock held. Power the chip on and move the lens from the idle
+ * position to current_val: here (sync), or on the work item.
+ */
+static int dw9817_wake(struct dw9817_device *dw9817_dev, bool sync)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&dw9817_dev->sd);
 	const char tx_data[2] = { DW9817_CTL_ADDR, 0x00 };
@@ -224,6 +316,15 @@ static int dw9817_wake(struct dw9817_device *dw9817_dev)
 	}
 
 	dw9817_dev->active = true;
+
+	if (!sync) {
+		/* The ramp is the first move: the next one is a plain write. */
+		dw9817_dev->first = false;
+		dw9817_dev->dac = dw9817_dev->idle_pos;
+		dw9817_start_ramp(dw9817_dev);
+		return 0;
+	}
+
 	dw9817_dev->first = true;
 
 	ret = dw9817_ramp(dw9817_dev, dw9817_dev->idle_pos,
@@ -231,17 +332,7 @@ static int dw9817_wake(struct dw9817_device *dw9817_dev)
 	if (ret)
 		return ret;
 
-	/*
-	 * Reset detection relies on reading the DAC back. Use it only if the
-	 * chip returns the value just written.
-	 */
-	if (!dw9817_dev->readback_checked) {
-		dw9817_dev->readback_checked = true;
-		dw9817_dev->readback =
-			dw9817_read_dac(client) == dw9817_dev->dac;
-		dev_info(&client->dev, "DAC readback %s\n",
-			 dw9817_dev->readback ? "works" : "unavailable");
-	}
+	dw9817_check_readback(dw9817_dev);
 
 	return 0;
 }
@@ -252,6 +343,9 @@ static int dw9817_park(struct dw9817_device *dw9817_dev)
 	struct i2c_client *client = v4l2_get_subdevdata(&dw9817_dev->sd);
 	const char tx_data[2] = { DW9817_CTL_ADDR, 0x01 };
 	int ret;
+
+	/* Stops ramp_work at its next step; it writes nothing after this. */
+	dw9817_dev->ramping = false;
 
 	if (!dw9817_dev->active)
 		return 0;
@@ -286,7 +380,7 @@ static int dw9817_regulator_event(struct notifier_block *nb,
 			     DW9817_PW_MIN_DELAY_US + DW9817_PW_DELAY_RANGE_US);
 
 		mutex_lock(&dw9817_dev->lock);
-		dw9817_wake(dw9817_dev);
+		dw9817_wake(dw9817_dev, true);
 		mutex_unlock(&dw9817_dev->lock);
 	} else if (action & REGULATOR_EVENT_PRE_DISABLE) {
 		mutex_lock(&dw9817_dev->lock);
@@ -302,7 +396,7 @@ static int dw9817_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct dw9817_device *dev_vcm = container_of(ctrl->handler,
 		struct dw9817_device, ctrls_vcm);
 	struct i2c_client *client = v4l2_get_subdevdata(&dev_vcm->sd);
-	int start, dac, ret;
+	int dac, ret = 0;
 
 	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
 		return -EINVAL;
@@ -314,6 +408,12 @@ static int dw9817_set_ctrl(struct v4l2_ctrl *ctrl)
 	}
 
 	mutex_lock(&dev_vcm->lock);
+
+	/* While ramp_work runs it owns the DAC: the new value is its target. */
+	if (dev_vcm->active && dev_vcm->ramping) {
+		dev_vcm->current_val = ctrl->val;
+		goto out;
+	}
 
 	if (dev_vcm->active && dev_vcm->readback) {
 		/* A chip that lost power since the last write reads back 0. */
@@ -327,16 +427,26 @@ static int dw9817_set_ctrl(struct v4l2_ctrl *ctrl)
 	}
 
 	if (!dev_vcm->active) {
-		/* Wake ramps from idle to current_val; then move from there. */
-		ret = dw9817_wake(dev_vcm);
-		if (ret)
-			goto out;
+		/* Wake, then ramp from idle to the new value on ramp_work. */
+		ret = dw9817_wake(dev_vcm, false);
+		if (!ret)
+			dev_vcm->current_val = ctrl->val;
+		goto out;
 	}
 
-	start = dev_vcm->first ? dev_vcm->current_val : dev_vcm->dac;
-	dev_vcm->first = false;
 	dev_vcm->current_val = ctrl->val;
-	ret = dw9817_ramp(dev_vcm, start, ctrl->val);
+
+	if (dev_vcm->first) {
+		/*
+		 * The first move after a synchronous wake (resume, regulator
+		 * enable): ramp, as the Raspberry Pi driver does, on ramp_work.
+		 */
+		dev_vcm->first = false;
+		dw9817_start_ramp(dev_vcm);
+	} else {
+		/* In-stream move: the caller limits the step (maxSlew). */
+		ret = dw9817_set_dac(dev_vcm, ctrl->val);
+	}
 
 out:
 	mutex_unlock(&dev_vcm->lock);
@@ -408,6 +518,7 @@ static int dw9817_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	mutex_init(&dw9817_dev->lock);
+	INIT_WORK(&dw9817_dev->ramp_work, dw9817_ramp_work);
 	dw9817_dev->idle_pos = DW9817_IDLE_POS;
 	dw9817_dev->current_val = DW9817_DEFAULT_POS;
 	dw9817_dev->dac = DW9817_IDLE_POS;
@@ -480,6 +591,7 @@ static void dw9817_remove(struct i2c_client *client)
 		mutex_lock(&dw9817_dev->lock);
 		dw9817_park(dw9817_dev);
 		mutex_unlock(&dw9817_dev->lock);
+		cancel_work_sync(&dw9817_dev->ramp_work);
 		if (dw9817_dev->vdd)
 			regulator_disable(dw9817_dev->vdd);
 		pm_runtime_set_suspended(&client->dev);
@@ -489,7 +601,9 @@ static void dw9817_remove(struct i2c_client *client)
 		regulator_unregister_notifier(dw9817_dev->vdd,
 					      &dw9817_dev->notifier);
 
+	/* The subdev is gone: no control set can queue the work again. */
 	dw9817_subdev_cleanup(dw9817_dev);
+	cancel_work_sync(&dw9817_dev->ramp_work);
 	mutex_destroy(&dw9817_dev->lock);
 }
 
@@ -504,9 +618,15 @@ static int __maybe_unused dw9817_vcm_suspend(struct device *dev)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct dw9817_device *dw9817_dev = sd_to_dw9817_vcm(sd);
 
+	/*
+	 * park stops ramp_work at its next step and ramps from wherever the
+	 * lens got to; wait for the work to return before powering down. No
+	 * control set queues it again: they need the device in use.
+	 */
 	mutex_lock(&dw9817_dev->lock);
 	dw9817_park(dw9817_dev);
 	mutex_unlock(&dw9817_dev->lock);
+	cancel_work_sync(&dw9817_dev->ramp_work);
 
 	if (dw9817_dev->vdd)
 		return regulator_disable(dw9817_dev->vdd);
@@ -536,7 +656,7 @@ static int __maybe_unused dw9817_vcm_resume(struct device *dev)
 	if (!dw9817_dev->active) {
 		usleep_range(DW9817_PW_MIN_DELAY_US,
 			     DW9817_PW_MIN_DELAY_US + DW9817_PW_DELAY_RANGE_US);
-		ret = dw9817_wake(dw9817_dev);
+		ret = dw9817_wake(dw9817_dev, true);
 		if (ret)
 			dev_dbg(dev, "wake deferred: %d\n", ret);
 	}
