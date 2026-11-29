@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -134,6 +135,16 @@ MODULE_PARM_DESC(qbc_adjust, "Quad Bayer broken line correction strength [0,2-5]
  */
 #define IMX708_EMBEDDED_LINE_WIDTH (5 * 5760)
 #define IMX708_NUM_EMBEDDED_LINES 1
+
+/*
+ * The same data as the sensor sends it: IMX708_EMBEDDED_DATA_LINES lines of
+ * DT 0x12 on VC 0, each as long as a RAW10 line of the mode (output width *
+ * 10 / 8 bytes), before the image lines. Only reported in the frame
+ * descriptor; the subdev has no metadata pad (dw-mipi-csi2rx has one sink
+ * pad and the 7.3 kernel no internal pads), so the CSI-2 receiver side
+ * (rkcif ID1 tap) captures it on its own.
+ */
+#define IMX708_EMBEDDED_DATA_LINES	5
 
 /* IMX708 native and active pixel array size. */
 #define IMX708_NATIVE_WIDTH		4640U
@@ -1835,6 +1846,58 @@ static int imx708_set_pad_format(struct v4l2_subdev *sd,
 	return 0;
 }
 
+/* Bytes in one embedded data line: the mode's width, RAW10 packed. */
+static unsigned int imx708_embedded_line_bytes(const struct imx708_mode *mode)
+{
+	return mode->width * 10 / 8;
+}
+
+static unsigned int imx708_embedded_size(const struct imx708_mode *mode)
+{
+	return imx708_embedded_line_bytes(mode) * IMX708_EMBEDDED_DATA_LINES;
+}
+
+/*
+ * Two entries on VC 0: the image (stream 0, RAW10) and the embedded data with
+ * the PDAF line (stream 1, DT 0x12). The lengths are maxima for the active
+ * mode. Informational: no receiver in the 7.3 graph routes stream 1.
+ */
+static int imx708_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx708 *imx708 = to_imx708(sd);
+	const struct imx708_mode *mode;
+	u32 code;
+
+	if (pad != 0)
+		return -EINVAL;
+
+	mutex_lock(&imx708->mutex);
+	mode = imx708->mode;
+	code = imx708_get_format_code(imx708);
+	mutex_unlock(&imx708->mutex);
+
+	memset(fd, 0, sizeof(*fd));
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 2;
+
+	fd->entry[0].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = code;
+	fd->entry[0].length = mode->width * mode->height * 10 / 8;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	fd->entry[1].flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	fd->entry[1].stream = 1;
+	fd->entry[1].pixelcode = MEDIA_BUS_FMT_META_10;
+	fd->entry[1].length = imx708_embedded_size(mode);
+	fd->entry[1].bus.csi2.vc = 0;
+	fd->entry[1].bus.csi2.dt = MIPI_CSI2_DT_EMBEDDED_8B;
+
+	return 0;
+}
+
 static const struct v4l2_rect *
 __imx708_get_pad_crop(struct imx708 *imx708, struct v4l2_subdev_state *sd_state,
 		      unsigned int pad, enum v4l2_subdev_format_whence which)
@@ -2199,6 +2262,7 @@ static const struct v4l2_subdev_pad_ops imx708_pad_ops = {
 	.set_fmt = imx708_set_pad_format,
 	.get_selection = imx708_get_selection,
 	.enum_frame_size = imx708_enum_frame_size,
+	.get_frame_desc = imx708_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx708_subdev_ops = {
