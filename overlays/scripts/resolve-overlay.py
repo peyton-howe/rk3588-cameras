@@ -301,9 +301,21 @@ def retarget_overlay(blob, port, isp=None, four_lane=False, link_frequency=None,
         for node in nodes:
             node.set("link-frequencies", value)
 
-    sensors = [
-        node for node in _fragment_nodes(root) if node.get("compatible") is not None
-    ]
+    # The sensor is the fragment the cam_portN_sensor fixup targets. Other
+    # fragments may also set a compatible (the IMX708's lens VCM does).
+    sensor_fixup = fixups.get(_retarget_name("cam_port_sensor", port)) or b""
+    sensors = []
+    for ref in sensor_fixup.split(b"\0"):
+        path, _, rest = ref.decode("ascii").partition(":")
+        if rest.startswith("target:"):
+            overlay = root.find(path + "/__overlay__")
+            if overlay is not None and overlay.get("compatible") is not None:
+                sensors.append(overlay)
+    if not sensors:
+        sensors = [
+            node for node in _fragment_nodes(root)
+            if node.get("compatible") is not None
+        ]
     if len(sensors) != 1:
         raise FdtError(f"expected one sensor node, found {len(sensors)}")
     sensor = sensors[0]

@@ -186,6 +186,14 @@ reg = u32s(prop(rock0, "/cam-port0-regulator", "phandle"))[0]
 assert u32s(prop(rock0, "/i2c@3/camera-port0", "vdig-supply")) == (reg,)
 # port0 must not create the port1 sensor node
 assert rock0.find("/i2c@4/camera-port1") is None
+# The IMX708 module's DW9817 VCM: enabled on the sensor's bus, fed by the
+# port regulator, and linked from the sensor through lens-focus.
+vcm0 = "/i2c@3/camera-port0-vcm@c"
+assert prop(rock0, vcm0, "compatible") == b"dongwoon,dw9817-vcm\0"
+assert prop(rock0, vcm0, "status") == b"okay\0"
+assert prop(rock0, vcm0, "reg") == struct.pack(">I", 0x0C)
+assert u32s(prop(rock0, vcm0, "VDD-supply")) == (reg,)
+assert u32s(prop(rock0, "/i2c@3/camera-port0", "lens-focus")) == (phandle(rock0, vcm0),)
 
 both = load("rock-both.dtb")
 assert prop(both, "/i2c@3/camera-port0", "compatible") == b"sony,imx708\0"
@@ -196,6 +204,10 @@ first = load("rock-port1-first.dtb")
 assert prop(first, "/i2c@4/camera-port1", "compatible") == b"sony,imx708\0"
 assert prop(first, "/isp@fdcb0000", "status") == b"okay\0"
 assert prop(first, "/isp@fdcc0000", "status") == b"disabled\0"
+vcm1 = "/i2c@4/camera-port1-vcm@c"
+assert prop(first, vcm1, "status") == b"okay\0"
+assert u32s(prop(first, "/i2c@4/camera-port1", "lens-focus")) == (phandle(first, vcm1),)
+assert u32s(prop(first, vcm1, "VDD-supply")) == (phandle(first, "/cam-port1-regulator"),)
 assert prop(both, "/csi@4", "status") == b"okay\0"
 assert u32s(prop(both, "/i2c@4/camera-port1", "reset-gpios"))[0] == phandle(both, "/gpio@2")
 
@@ -210,6 +222,13 @@ assert prop(opi, "/i2c@7/camera-port1", "reg") == struct.pack(">I", 0x1A)
 assert prop(opi, "/i2c@7/camera-port2", "compatible") == b"sony,imx219\0"
 assert prop(opi, "/i2c@7/camera-port2", "reg") == struct.pack(">I", 0x10)
 assert u64(prop(opi, "/i2c@7/camera-port2/port/endpoint", "link-frequencies")) == 456000000
+# port1 and port2 share i2c7: each port has its own VCM placeholder, and
+# only the IMX708's is enabled. The imx219 has no lens-focus.
+assert u32s(prop(opi, "/i2c@7/camera-port1", "lens-focus")) == (
+    phandle(opi, "/i2c@7/camera-port1-vcm@c"),)
+assert prop(opi, "/i2c@7/camera-port1-vcm@c", "status") == b"okay\0"
+assert prop(opi, "/i2c@7/camera-port2-vcm@c", "status") == b"disabled\0"
+assert opi.find("/i2c@7/camera-port2").get("lens-focus") is None
 assert prop(opi, "/csi@fdd10000", "status") == b"okay\0"
 assert u32s(prop(opi, "/csi@fdd10000/ports/port@0/endpoint", "bus-type")) == (4,)
 assert u32s(prop(opi, "/csi@fdd10000/ports/port@0/endpoint", "data-lanes")) == (1, 2)
