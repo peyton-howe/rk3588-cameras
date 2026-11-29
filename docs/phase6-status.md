@@ -1,13 +1,13 @@
 # Phase 6 (libcamera rkisp2 IPA) status and next steps
 
-Updated 2026-11-28. Everything is local: no pushes, no PRs. Kernel repo branch
-`rkisp2-isp30-unite-flag`, HEAD `cf2ce7b`. libcamera branch `rkisp2-isp30`,
-tip `75d8fb25`.
+Updated 2026-11-29. Everything is local: no pushes, no PRs. Kernel repo branch
+`rkisp2-isp30-unite-flag`, HEAD `cad91a7` (FORK_SHA bump). libcamera branch
+`rkisp2-isp30`, tip `b9b41ce3`.
 
 ## Pinned fork
 
-`libcamera/source.conf` `FORK_SHA` is `75d8fb252b0524188f424a4ead81e53a22aed365`
-(stage 7, bumped after validate7 p17d passed).
+`libcamera/source.conf` `FORK_SHA` is `b9b41ce3ca6d32a057c430a60ef1bbacba4da2b4`
+(stage 8, bumped after the p18m final runs passed).
 
 ## Stage status
 
@@ -15,7 +15,7 @@ tip `75d8fb25`.
 | --- | --- |
 | 0-3b, 4 ColorProcessing, 5 YNR/CNR/SHARP, 6 RAWAE AE | accepted (stage 6: V7 parked) |
 | 7 DRC / dehaze / 3DLUT | ACCEPTED (validate7 p17d PASS, 0 lockups) |
-| 8 AF | not started (NEXT) |
+| 8 contrast AF | ACCEPTED (p18m: R2 and validate7 final runs PASS) |
 
 ## Stage 7 commits
 
@@ -34,11 +34,55 @@ tip `75d8fb25`.
 `724513fd` must not be built alone: imx708.yaml names algorithms that only
 exist from `7ec385c9`. The IPA test suite is 18/18 at `75d8fb25`.
 
+## Stage 8 commits (contrast AF)
+
+| Repo | Commit | What |
+| --- | --- | --- |
+| rk3588-cameras | `c91813b` | `rkaiq-iq-to-yaml --af` emits the Af measure register values |
+| rk3588-cameras | `000a0c9` | phase6-tap logs the RAWAF stats line |
+| rk3588-cameras | `f1b6e1e` | overlays: imx708 enables the module's DW9817 VCM, linked with lens-focus |
+| rk3588-cameras | `267310e` | dkms: `dw9817-vcm` driver |
+| rk3588-cameras | `5b87656` | dw9817: in-stream focus moves written at once, ramp only on a work item |
+| rk3588-cameras | `06487a3`, `e246b90` | temporary `rawaf_grid` param and ISR timing; `rawaf_grid=N` really skips the grid RAM reads |
+| rk3588-cameras | `4578de7` | rkisp2: read the RAWAF grid only on the frames the params ask for |
+| libcamera | `bd8cd8cc` | rkisp2: plumb the focus lens |
+| libcamera | `f70308dd` | rkisp2: Af measurement and manual lens control |
+| libcamera | `3e8e2b86` | rkisp2: af: auto and continuous focus |
+| libcamera | `169461af` | rkisp2: data: imx708: Af tuning section |
+| libcamera | `1aff37c4` | rkisp2: af: ask for the RAWAF grid only when a measure is wanted |
+| libcamera | `b9b41ce3` | rkisp2: af: ask for the grid only on scan measure frames (tip) |
+| libcamera (cross-stage) | `d7e1b89b` | libipa: agc: derive the maximum exposure from the VBLANK maximum |
+
+`d7e1b89b` fixes the exposure-ceiling limit for every stage; validate7 was
+re-passed on it (p18m, V1-V9). The notes behind this are in round2:
+`stage8-impl-notes.md`, `8k-impl-notes.md`, `rawaf-grid-param-notes.md`,
+`rawaf-grid-on-request-notes.md`, `dw9817-async-notes.md`.
+
+Validators (`validate8.sh`, `af8.py`, in `tools/isp30-fixtures/phase6/validate/`),
+commits `8799846`, `f4f78e3`, `c5380f5`, `fe9bd07`, `cec8e28`, `93de48a`,
+`294f71d`, `9551c6c`, `7bed5b7`: R1/R2 rounds; V3 t-gap and thr0 grid gates;
+V4 forward settle scan; V5 FocusFoM sweep and scene guard; V6/V7 run on the
+shipped yaml with their own sweep reference and a position gate relative to the
+same run's FoM sweep; V9 A/B/A with sensor-control identity and drift-widened
+tolerances; changed blocks masked for fan LEDs.
+
+## Stage 8 result
+
+Final runs on p18m (libcamera `b9b41ce3`): R2 PASS (V5-V9; V8 199.8 vs 200.1 fps,
+frameloss 0), validate7 PASS (V1-V9). R1 passed earlier (R1e, V9 later PASS).
+
+Caveats: V7 distance-change part is soft and was not run (`MOVE_RUN=1`); scene
+notes (fan LEDs, daylight blocked, camera facing away) affect the V9 image
+gates; the RAWAF grid is read only on settled frames, so FocusFoM exists only
+on those frames.
+
 ## Board state
 
-ROCK 5B+ runs the p17 libcamera deb, `0.8.0+rk3588.6625.g75d8fb25-1~stonking`.
-DKMS srcversion is unchanged (5FBE35A1E55A443ACF50ADD). No reboot since
-2026-11-27 14:36 PT.
+ROCK 5B+: libcamera p18m `0.8.0+rk3588.6632.gb9b41ce3-1~stonking`; DKMS p18l
+(`dw9817-vcm` srcversion `A585828588C290EC1685000`, `rockchip_isp2`
+`4CF73D5253DBDF97794951D`, rawaf grid on request); overlays include the VCM
+(lens `4-000c`). IRQ numbers change between boots; the install helper
+discovers and pins them.
 
 ## validate7 result
 
@@ -68,7 +112,8 @@ set `VAR_DIR` to the variants directory).
 
 ## NEXT-STEPS
 
-1. Stage 8, AF.
+1. PDAF phase: start from the RPi imx708 PDAF (research: round2 `pdaf-rkaiq-research.md`).
+2. Parked items below.
 
 ## Parked
 
