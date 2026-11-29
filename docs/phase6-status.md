@@ -6,16 +6,16 @@ tip `75d8fb25`.
 
 ## Pinned fork
 
-`libcamera/source.conf` `FORK_SHA` is still `0db1250fe38d5f106b4cb738d94601601bf76643`
-(stage 6, RAWAE3 AE). It has NOT been bumped for stage 7.
+`libcamera/source.conf` `FORK_SHA` is `75d8fb252b0524188f424a4ead81e53a22aed365`
+(stage 7, bumped after validate7 p17d passed).
 
 ## Stage status
 
 | Stage | State |
 | --- | --- |
 | 0-3b, 4 ColorProcessing, 5 YNR/CNR/SHARP, 6 RAWAE AE | accepted (stage 6: V7 parked) |
-| 7 DRC / dehaze / 3DLUT | implemented, installed on the ROCK 5B+, validate7 not yet passing (see V4 below) |
-| 8 AF | not started |
+| 7 DRC / dehaze / 3DLUT | ACCEPTED (validate7 p17d PASS, 0 lockups) |
+| 8 AF | not started (NEXT) |
 
 ## Stage 7 commits
 
@@ -40,15 +40,23 @@ ROCK 5B+ runs the p17 libcamera deb, `0.8.0+rk3588.6625.g75d8fb25-1~stonking`.
 DKMS srcversion is unchanged (5FBE35A1E55A443ACF50ADD). No reboot since
 2026-11-27 14:36 PT.
 
-## validate7 result (p17b, 2026-11-28 17:39 PT, validate7-20261128-173937)
+## validate7 result
 
-Only V4 fails (V4 drc and V4 dhz). V1-V3 and V5-V9 PASS, 0 lockups. Triage
-(round2 `phase6-stage7-triage.md`, "V4 (p17b)"): a validator gate bug, not
-stale hardware state. The per-pixel mean abs diff between two noisy runs moves
-about +-40% between rounds on the same binary, and the gate margin is 1.2x. No
-kernel Q6 `pre_configure` reset is needed on this evidence. The dhz pair also
-cannot test the stale-state case, because the streams before it already had
-dehaze on.
+p17b (2026-11-28 17:39 PT): only V4 failed, triaged as a validator gate bug
+(per-pixel noise swings about +-40% against a 1.2x margin), not stale hardware
+state. No kernel Q6 `pre_configure` reset is needed.
+
+p17c (validate7-20261128-185230): V4 dhz fixed by the tile-mean gate, but V4 drc
+and V5 failed. Triage found the one-step linear gain match under-compensates
+(pipeline is nonlinear), so "matched" was always about 15% bright and sat on the
++-15% gate, and the tile-SD gate was wrong at matched brightness. The V4/V5
+validator fixes followed that triage (tooling, not in this repo).
+
+p17d (validate7-20261128-190433, libcamera 75d8fb25): PASS, V1-V8, 0 lockups.
+Stage 7 ACCEPTED. FORK_SHA bumped to 75d8fb25.
+
+7e review (round2 `7e-tapstats-review.md`): the ~260 lines of `PHASE6_TAP_STATS`
+code swept into `cf2ce7b` get verdict KEEP.
 
 ## Tooling not in this repo
 
@@ -59,21 +67,9 @@ decode tools under `tools/isp30-fixtures/phase6/`), so they were not copied.
 Decide on a home (for example `tools/isp30-fixtures/phase6/validate/`) before
 relying on them from a clone.
 
-## NEXT-STEPS (in order)
+## NEXT-STEPS
 
-1. Fix the V4 validator gate per the triage. In `tone7.py` `fresh()`, add
-   per-frame tile means (16x16 tiles of the 4x subsample). Gate: the MAD of tile
-   means at frames k and k+1 must be <= max(1.2x base, base + 1 code). Keep the
-   pixel MAD as info. Add a selftest case. Run `fresh_pair dhz` straight after a
-   stream with dehaze off (off.yaml, or a one-off dehaze-off yaml), so dhz1 is
-   off-to-on and dhz2 is on-to-on, as the drc pair already is.
-2. Rerun validate7 on the board (no new deb needed).
-3. Bump `FORK_SHA` in `libcamera/source.conf` to the passing libcamera SHA
-   (currently expected `75d8fb25`) and commit it.
-4. Review the extra code in `cf2ce7b` (7e): the commit swept in about 260 lines
-   of `PHASE6_TAP_STATS` code (stage 6 stats logging) that had only existed in
-   an uncommitted working copy. Keep, split or drop it.
-5. Stage 8, AF.
+1. Stage 8, AF.
 
 ## Parked
 
