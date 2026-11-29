@@ -50,7 +50,7 @@ p17c (validate7-20261128-185230): V4 dhz fixed by the tile-mean gate, but V4 drc
 and V5 failed. Triage found the one-step linear gain match under-compensates
 (pipeline is nonlinear), so "matched" was always about 15% bright and sat on the
 +-15% gate, and the tile-SD gate was wrong at matched brightness. The V4/V5
-validator fixes followed that triage (tooling, not in this repo).
+validator fixes followed that triage (tooling, now in `tools/isp30-fixtures/phase6/validate/`).
 
 p17d (validate7-20261128-190433, libcamera 75d8fb25): PASS, V1-V8, 0 lockups.
 Stage 7 ACCEPTED. FORK_SHA bumped to 75d8fb25.
@@ -58,14 +58,13 @@ Stage 7 ACCEPTED. FORK_SHA bumped to 75d8fb25.
 7e review (round2 `7e-tapstats-review.md`): the ~260 lines of `PHASE6_TAP_STATS`
 code swept into `cf2ce7b` get verdict KEEP.
 
-## Tooling not in this repo
+## Tooling
 
-`validate7.sh` and `tone7.py` (with `ae6.py`, `noise_metric.py`) live untracked
-in `round2/phase6-validate/` outside any git repo, next to validate3b-validate6.
-This repo has no matching location for the validators (only the phase6-tap and
-decode tools under `tools/isp30-fixtures/phase6/`), so they were not copied.
-Decide on a home (for example `tools/isp30-fixtures/phase6/validate/`) before
-relying on them from a clone.
+The phase 6 board validators (`validate23.sh`, `validate3b.sh`, `validate4`-`validate7.sh`,
+`motion-pass.sh`) and their analysers (`tone7.py`, `ae6.py`, `noise*.py`,
+`noise_metric.py`) are in `tools/isp30-fixtures/phase6/validate/`. `validate7.sh`
+reads variant YAMLs from `VAR_DIR` (default `../stage7-variants`, not in this repo;
+set `VAR_DIR` to the variants directory).
 
 ## NEXT-STEPS
 
