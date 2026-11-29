@@ -400,7 +400,7 @@ struct rkisp2_stats {
 	struct rkisp2_buffer *cur_buf;
 
 	unsigned int awb_window_offset;
-	/* TEMPORARY: rawaf_grid module param, latched at stream on. */
+	/* rawaf_grid module param, latched at stream on: N reads no grid. */
 	bool rawaf_grid;
 };
 
@@ -581,6 +581,13 @@ struct rkisp2_params {
 	u32 meas_stats;
 	u32 meas_3a;
 	bool afaemode;
+	/*
+	 * A RAWAF block with RKISP2_PARAMS_FL_AF_GRID asked for the grid of
+	 * frame @af_grid_seq (the frame its params buffer applies to). The
+	 * frame end of that frame reads it (rkisp2_stats_get_af()).
+	 */
+	bool af_grid;
+	u32 af_grid_seq;
 	/*
 	 * LDCH is enabled. LDCH_STS bit 0 itself is cleared again after every
 	 * forced shadow update (rkisp2_params_cfg_upd()), so this is the

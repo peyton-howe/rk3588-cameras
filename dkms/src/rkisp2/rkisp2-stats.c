@@ -22,16 +22,17 @@
 #define RKISP2_STATS_DEV_NAME	RKISP2_DRIVER_NAME "_stats"
 
 /*
- * TEMPORARY (stage 8 V8 cost measurement, stage8-r1-triage.md fix 7):
- * rawaf_grid=N skips the 900 RAWAF grid RAM reads at frame end, keeping
- * the window B sums, int_state and done; the grid cells are then all 0.
- * Writable at runtime, latched per stats stream at stream on, so a stream
- * never switches mid-way. Default Y, the normal behaviour.
+ * The RAWAF 15x15 grid is 900 RAM port reads at frame end, about 186 us in
+ * the hard IRQ (stage 8 V8), so it is read only for the frames whose params
+ * ask for it (RKISP2_PARAMS_FL_AF_GRID). rawaf_grid=N is a global override
+ * that never reads it, even when asked; the window B sums, int_state and
+ * done are read either way. Writable at runtime, latched per stats stream
+ * at stream on, so a stream never switches mid-way.
  */
 static bool rawaf_grid = true;
 module_param(rawaf_grid, bool, 0644);
 MODULE_PARM_DESC(rawaf_grid,
-		 "TEMPORARY: read the RAWAF 15x15 grid RAM at frame end, latched at stats stream on (default Y)");
+		 "Read the RAWAF 15x15 grid on the frames whose params ask for it; N: never (latched at stats stream on, default Y)");
 
 /*
  * TEMPORARY: hard IRQ time of the ISP interrupt, of the frame end stats
@@ -739,7 +740,7 @@ static void rkisp2_stats_af_read(struct rkisp2_device *rkisp2,
 		af->highlit_cnt_winb += rkisp2_read_core(rkisp2, core,
 					ISP3X_RAWAF_HIGHLIT_CNT_WINB);
 
-		/* rawaf_grid=N (temporary V8 A/B): cells stay 0. */
+		/* Not asked for, or rawaf_grid=N: cells stay 0. */
 		if (!grid)
 			continue;
 
@@ -759,6 +760,7 @@ static void rkisp2_stats_af_read(struct rkisp2_device *rkisp2,
 		}
 	}
 	af->done = 1;
+	af->grid = grid;
 }
 
 /*
@@ -770,13 +772,27 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 				struct v4l2_isp_buffer *pbuf)
 {
 	struct rkisp2_device *rkisp2 = stats->rkisp2;
+	struct rkisp2_params *params = &rkisp2->params;
 	union rkisp2_stats_block *block;
 	unsigned int core;
 	u32 ctrl[2], done;
+	bool grid;
 	u64 t0;
 
-	if (!(rkisp2->params.meas_stats & RKISP2_MEAS_RAWAF))
+	if (!(params->meas_stats & RKISP2_MEAS_RAWAF))
 		return;
+
+	/*
+	 * This frame's grid request, if any. Frame n's params go in at frame
+	 * n - 1's end, after its stats (rkisp2_isp_isr()), and n + 1's only
+	 * after these, so a request for n is still here. One for another
+	 * frame is left alone; a match is consumed, done or not.
+	 */
+	grid = params->af_grid &&
+	       params->af_grid_seq == rkisp2->isp.frame_sequence;
+	if (grid)
+		params->af_grid = false;
+	grid = grid && stats->rawaf_grid;
 
 	block = rkisp2_init_stats_block(rkisp2, pbuf, RKISP2_STATS_BLOCK_RAWAF);
 	if (IS_ERR(block))
@@ -792,7 +808,7 @@ static void rkisp2_stats_get_af(struct rkisp2_stats *stats,
 		return;
 
 	t0 = ktime_get_ns();
-	rkisp2_stats_af_read(rkisp2, &block->af, stats->rawaf_grid);
+	rkisp2_stats_af_read(rkisp2, &block->af, grid);
 	rkisp2_isr_time_add(RKISP2_ISR_TIME_AF, ktime_get_ns() - t0);
 
 	for (core = 0; core < rkisp2_num_cores(rkisp2); core++)

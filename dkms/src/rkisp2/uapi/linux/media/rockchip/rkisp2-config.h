@@ -359,14 +359,22 @@ struct rkisp2_af_cell {
  * @afm_sum_b: Focus value sum of window B (RAWAF_SUM_B)
  * @afm_lum_b: Luma sum of window B (RAWAF_LUM_B)
  * @highlit_cnt_winb: Highlight pixel count of window B
- * @cells: Window A, 15x15 grid, row-major, four focus values per cell
+ * @cells: Window A, 15x15 grid, row-major, four focus values per cell;
+ *	   all 0 unless @grid is set
  * @done: Nonzero when the measurement of this frame was read
+ * @grid: Nonzero when @cells were read for this frame
  * @reserved: padding
  *
  * What vendor rkisp_stats_get_rawaf_meas_reg() reads. In dual-ISP mode
  * @int_state is the OR of the two cores, the window B sums add up and each
  * grid cell is the sum of the two half cells that make it up. Present only
  * while a RKISP2_PARAMS_BLOCK_RAWAF block has the engine on.
+ *
+ * The window B sums, @int_state and @done come with every frame. The grid
+ * takes 900 register reads in the frame end interrupt (about 186 us on
+ * RK3588), so it is read only for a frame whose params buffer carries a
+ * RAWAF block with RKISP2_PARAMS_FL_AF_GRID (see struct rkisp2_params_af),
+ * and @grid says whether it was.
  */
 struct rkisp2_stats_af {
 	struct v4l2_isp_block_header header;
@@ -376,7 +384,8 @@ struct rkisp2_stats_af {
 	__u32 highlit_cnt_winb;
 	struct rkisp2_af_cell cells[RKISP2_AF_GRID_NUM];
 	__u8 done;
-	__u8 reserved[7];
+	__u8 grid;
+	__u8 reserved[6];
 };
 
 /**
@@ -2198,6 +2207,14 @@ struct rkisp2_af_ldg_curve {
 	__u16 gslp;
 };
 
+/*
+ * RAWAF block flag: read the 15x15 grid of this frame (struct
+ * rkisp2_params_af). The first driver flag, V4L2_ISP_FL_DRIVER_FLAGS(0)
+ * (V4L2_ISP_PARAMS_FL_DRIVER_FLAGS(0) before Linux 7.3), spelt out as the
+ * macro has two names.
+ */
+#define RKISP2_PARAMS_FL_AF_GRID	(1U << 8)
+
 /**
  * struct rkisp2_params_af - auto focus measure (RAWAF)
  *
@@ -2221,6 +2238,14 @@ struct rkisp2_af_ldg_curve {
  * results meanwhile.
  *
  * Disable clears RAWAF_CTRL bit 0 (and RAWAE_BIG1's in AE mode).
+ *
+ * RKISP2_PARAMS_FL_AF_GRID in @header.flags asks for the 15x15 grid of the
+ * frame this params buffer applies to (struct rkisp2_stats_af @grid and
+ * @cells); without it that frame's stats carry the window B sums only. The
+ * flag may come with BLOCK_ENABLE (programmed, and the grid read), or alone,
+ * with neither BLOCK_ENABLE nor BLOCK_DISABLE: then the block keeps its full
+ * size, the payload is ignored and the engine is not touched. It asks for one
+ * frame: a block without it, or no RAWAF block, reads no grid.
  *
  * @header: The RkISP2 parameters block header
  * @win: Windows A and B, frame coordinates (16 bits each; the register

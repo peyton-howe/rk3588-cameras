@@ -245,6 +245,14 @@ rkisp2_params_block_types_info[] = {
 static_assert(ARRAY_SIZE(rkisp2_params_handlers) ==
 	      ARRAY_SIZE(rkisp2_params_block_types_info));
 
+/* The uAPI spells out the first driver flag; the macro has two names. */
+#ifdef V4L2_ISP_FL_DRIVER_FLAGS
+static_assert(RKISP2_PARAMS_FL_AF_GRID == BIT(V4L2_ISP_FL_DRIVER_FLAGS(0)));
+#else
+static_assert(RKISP2_PARAMS_FL_AF_GRID ==
+	      BIT(V4L2_ISP_PARAMS_FL_DRIVER_FLAGS(0)));
+#endif
+
 /* Blocks stay a multiple of 8 bytes (v4l2-isp block size rule). */
 static_assert(sizeof(struct rkisp2_params_dpcc) % 8 == 0);
 static_assert(sizeof(struct rkisp2_params_gic) % 8 == 0);
@@ -3000,6 +3008,16 @@ static void rkisp2_params_af(struct rkisp2_params *params,
 		return;
 	}
 
+	/*
+	 * The grid request is for the frame this buffer applies to (the
+	 * sequence rkisp2_params_configure() gives it). Alone, without
+	 * BLOCK_ENABLE, it leaves the engine as it is.
+	 */
+	if (block.header->flags & RKISP2_PARAMS_FL_AF_GRID) {
+		params->af_grid = true;
+		params->af_grid_seq = rkisp2->isp.frame_sequence + 1;
+	}
+
 	if (!(block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return;
 
@@ -4062,6 +4080,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	params->meas_stats = 0;
 	params->meas_3a = 0;
 	params->afaemode = false;
+	params->af_grid = false;
 	/*
 	 * LDCH starts off in every stream: the mesh sizes belong to the sink
 	 * of the stream that enabled it. A block queued for this stream
