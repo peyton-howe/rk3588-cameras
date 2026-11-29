@@ -25,6 +25,10 @@ int rkcif_stream_register(struct rkcif_device *rkcif,
 
 void rkcif_stream_unregister(struct rkcif_stream *stream);
 
+bool rkcif_stream_is_tap(const struct rkcif_stream *stream);
+
+unsigned int rkcif_stream_tap_line_bytes(const struct rkcif_stream *stream);
+
 const struct rkcif_output_fmt *
 rkcif_stream_find_output_fmt(struct rkcif_stream *stream, bool ret_def,
 			     u32 pixelfmt);

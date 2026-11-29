@@ -8,6 +8,7 @@
 
 #include <linux/pm_runtime.h>
 
+#include <media/mipi-csi2.h>
 #include <media/v4l2-common.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-ioctl.h>
@@ -24,6 +25,10 @@
 #define CIF_MIN_HEIGHT	 64
 #define CIF_MAX_WIDTH	 8192
 #define CIF_MAX_HEIGHT	 8192
+
+/* Embedded data tap: width in samples (one data byte each), height in lines */
+#define CIF_TAP_MIN_WIDTH  4
+#define CIF_TAP_MAX_LINES  16
 
 static inline struct rkcif_buffer *to_rkcif_buffer(struct vb2_v4l2_buffer *vb)
 {
@@ -85,6 +90,8 @@ void rkcif_stream_pingpong(struct rkcif_stream *stream)
 	buffer = stream->buffers[stream->frame_phase];
 	if (!buffer->is_dummy)
 		rkcif_stream_complete_buffer(stream, buffer);
+	else
+		stream->dummy_frames++;
 
 	buffer = rkcif_stream_pop_buffer(stream);
 	if (buffer) {
@@ -249,18 +256,111 @@ static void rkcif_stream_queue_buffer(struct vb2_buffer *vb)
 	rkcif_stream_push_buffer(stream, buffer);
 }
 
+bool rkcif_stream_is_tap(const struct rkcif_stream *stream)
+{
+	return stream->meta_fmt &&
+	       stream->pix.pixelformat == stream->meta_fmt->fourcc;
+}
+
+/* Bytes the sensor sends per embedded line (RAW10: 5 per 4 samples). */
+unsigned int rkcif_stream_tap_line_bytes(const struct rkcif_stream *stream)
+{
+	return DIV_ROUND_UP(stream->pix.width * stream->meta_fmt->depth, 8);
+}
+
+/*
+ * Informational: compare the tap format with the first frame descriptor
+ * upstream that has a DT 0x12 entry (imx708 reports one). The format the
+ * user set wins, so a line count sweep can go past the reported maximum.
+ */
+static void rkcif_stream_tap_check_source(struct rkcif_stream *stream)
+{
+	struct rkcif_interface *interface = stream->interface;
+	struct device *dev = stream->rkcif->dev;
+	unsigned int bytes = rkcif_stream_tap_line_bytes(stream) *
+			     stream->pix.height;
+	struct v4l2_mbus_frame_desc fd;
+	struct media_pad *pad;
+
+	pad = media_pad_remote_pad_first(&interface->pads[RKCIF_IF_PAD_SINK]);
+	for (unsigned int hop = 0; pad && hop < 4; hop++) {
+		struct media_entity *entity = pad->entity;
+		struct media_pad *sink = NULL;
+		struct v4l2_subdev *sd;
+
+		if (!is_media_entity_v4l2_subdev(entity))
+			break;
+		sd = media_entity_to_v4l2_subdev(entity);
+
+		if (!v4l2_subdev_call(sd, pad, get_frame_desc, pad->index, &fd) &&
+		    fd.type == V4L2_MBUS_FRAME_DESC_TYPE_CSI2) {
+			for (unsigned int i = 0; i < fd.num_entries; i++) {
+				const struct v4l2_mbus_frame_desc_entry *e =
+					&fd.entry[i];
+
+				if (e->bus.csi2.dt != MIPI_CSI2_DT_EMBEDDED_8B)
+					continue;
+
+				dev_info(dev,
+					 "stream %d: embedded tap %ux%u (%u bytes/line), '%s' reports vc %u up to %u bytes\n",
+					 stream->id, stream->pix.width,
+					 stream->pix.height,
+					 rkcif_stream_tap_line_bytes(stream),
+					 entity->name, e->bus.csi2.vc,
+					 e->length);
+				if (bytes > e->length)
+					dev_warn(dev,
+						 "stream %d: embedded tap wants %u bytes, more than reported\n",
+						 stream->id, bytes);
+				return;
+			}
+		}
+
+		for (unsigned int i = 0; i < entity->num_pads; i++) {
+			if (entity->pads[i].flags & MEDIA_PAD_FL_SINK) {
+				sink = &entity->pads[i];
+				break;
+			}
+		}
+		pad = sink ? media_pad_remote_pad_first(sink) : NULL;
+	}
+
+	dev_info(dev, "stream %d: embedded tap %ux%u, no DT 0x12 frame descriptor upstream\n",
+		 stream->id, stream->pix.width, stream->pix.height);
+}
+
 static int rkcif_stream_start_streaming(struct vb2_queue *queue,
 					unsigned int count)
 {
 	struct rkcif_stream *stream = queue->drv_priv;
 	struct rkcif_device *rkcif = stream->rkcif;
+	struct media_pipeline *pipe = &stream->pipeline;
+	bool tap = rkcif_stream_is_tap(stream);
 	u64 mask;
 	int ret;
 
 	stream->frame_idx = 0;
 	stream->frame_phase = 0;
+	stream->dummy_frames = 0;
 
-	ret = video_device_pipeline_start(&stream->vdev, &stream->pipeline);
+	/*
+	 * The embedded data tap has no route on the interface and enables no
+	 * stream upstream: it captures what the image stream (ID0) brings in.
+	 * It joins ID0's media pipeline, since the two share every pad from
+	 * the interface up, and its link must already be enabled when ID0
+	 * starts (links cannot change while the pipeline runs).
+	 */
+	if (tap) {
+		if (!media_pad_remote_pad_first(&stream->pad)) {
+			dev_err(rkcif->dev, "stream %d: embedded tap link not enabled\n",
+				stream->id);
+			ret = -ENOLINK;
+			goto err_out;
+		}
+		pipe = &stream->interface->streams[RKCIF_ID0].pipeline;
+	}
+
+	ret = video_device_pipeline_start(&stream->vdev, pipe);
 	if (ret) {
 		dev_err(rkcif->dev, "failed to start pipeline %d\n", ret);
 		goto err_out;
@@ -280,6 +380,11 @@ static int rkcif_stream_start_streaming(struct vb2_queue *queue,
 		ret = stream->start_streaming(stream);
 		if (ret < 0)
 			goto err_runtime_put;
+	}
+
+	if (tap) {
+		rkcif_stream_tap_check_source(stream);
+		return 0;
 	}
 
 	mask = BIT_ULL(stream->id);
@@ -321,9 +426,18 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
 {
 	struct rkcif_stream *stream = queue->drv_priv;
 	struct rkcif_device *rkcif = stream->rkcif;
+	bool tap = rkcif_stream_is_tap(stream);
+	bool source_running;
 	unsigned long flags;
 	u64 mask;
 	long ret;
+
+	/*
+	 * The tap only sees frame ends while an image stream on the interface
+	 * keeps the source running. Once that one has stopped (at a frame
+	 * end, then the source) no frame end comes: stop the tap at once.
+	 */
+	source_running = !tap || rkcif_interface_has_other_streams(stream);
 
 	/*
 	 * Stop the capture first, at the next frame end, while the source is
@@ -337,8 +451,10 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
 	stream->stopping = true;
 	spin_unlock_irqrestore(&stream->stop_lock, flags);
 
-	ret = wait_event_timeout(stream->wq_stopped, !READ_ONCE(stream->stopping),
-				 msecs_to_jiffies(1000));
+	ret = source_running ?
+		wait_event_timeout(stream->wq_stopped,
+				   !READ_ONCE(stream->stopping),
+				   msecs_to_jiffies(1000)) : 0;
 
 	spin_lock_irqsave(&stream->stop_lock, flags);
 	if (stream->stopping) {
@@ -350,14 +466,16 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
 	}
 	spin_unlock_irqrestore(&stream->stop_lock, flags);
 
-	if (!ret)
+	if (!ret && source_running)
 		dev_warn(rkcif->dev, "stream %d: no frame end within 1 s, capture stopped mid-frame\n",
 			 stream->id);
 
-	/* Now stop the source */
-	mask = BIT_ULL(stream->id);
-	v4l2_subdev_disable_streams(&stream->interface->sd, RKCIF_IF_PAD_SRC,
-				    mask);
+	/* Now stop the source (the tap enabled none) */
+	if (!tap) {
+		mask = BIT_ULL(stream->id);
+		v4l2_subdev_disable_streams(&stream->interface->sd,
+					    RKCIF_IF_PAD_SRC, mask);
+	}
 
 	/*
 	 * Reset the host's capture logic now that the DMA is idle, unless
@@ -374,6 +492,11 @@ static void rkcif_stream_stop_streaming(struct vb2_queue *queue)
 
 	/* The DMA is idle: buffers and the dummy buffer can go */
 	rkcif_stream_return_all_buffers(stream, VB2_BUF_STATE_ERROR);
+
+	if (tap)
+		dev_info(rkcif->dev, "stream %d: embedded tap stopped, %d frames, %u to the dummy buffer%s\n",
+			 stream->id, stream->frame_idx, stream->dummy_frames,
+			 source_running ? "" : " (source already stopped)");
 
 	pm_runtime_put(rkcif->dev);
 
@@ -394,6 +517,33 @@ static int rkcif_stream_fill_format(struct rkcif_stream *stream,
 	const struct rkcif_output_fmt *fmt;
 	u32 height, width;
 	int ret;
+
+	/*
+	 * Embedded data (V4L2_META_FMT_GENERIC_CSI2_10): width in data
+	 * samples, as on the bus, height in lines. Each line is stored as
+	 * received, RAW10 packed (5 bytes per 4 samples).
+	 */
+	if (stream->meta_fmt && pix->pixelformat == stream->meta_fmt->fourcc) {
+		u32 bpl;
+
+		width = clamp_t(u32, pix->width, CIF_TAP_MIN_WIDTH,
+				CIF_MAX_WIDTH);
+		width = ALIGN(width, 4);
+		height = clamp_t(u32, pix->height, 1, CIF_TAP_MAX_LINES);
+		bpl = ALIGN(DIV_ROUND_UP(width * stream->meta_fmt->depth, 8),
+			    16);
+
+		memset(pix, 0, sizeof(*pix));
+		pix->pixelformat = stream->meta_fmt->fourcc;
+		pix->width = width;
+		pix->height = height;
+		pix->field = V4L2_FIELD_NONE;
+		pix->num_planes = 1;
+		pix->plane_fmt[0].bytesperline = bpl;
+		pix->plane_fmt[0].sizeimage = bpl * height;
+
+		return 0;
+	}
 
 	fmt = rkcif_stream_find_output_fmt(stream, true, pix->pixelformat);
 	height = clamp_t(u32, pix->height, CIF_MIN_HEIGHT, CIF_MAX_HEIGHT);
@@ -450,6 +600,11 @@ static int rkcif_stream_enum_formats(struct file *file, void *priv,
 {
 	struct rkcif_stream *stream = video_drvdata(file);
 
+	if (stream->meta_fmt && f->index == stream->out_fmts_num) {
+		f->pixelformat = stream->meta_fmt->fourcc;
+		return 0;
+	}
+
 	if (f->index >= stream->out_fmts_num)
 		return -EINVAL;
 
@@ -468,6 +623,17 @@ static int rkcif_stream_enum_framesizes(struct file *file, void *fh,
 
 	if (!rkcif_stream_find_output_fmt(stream, false, fsize->pixel_format))
 		return -EINVAL;
+
+	if (stream->meta_fmt && fsize->pixel_format == stream->meta_fmt->fourcc) {
+		fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+		fsize->stepwise.min_width = CIF_TAP_MIN_WIDTH;
+		fsize->stepwise.max_width = CIF_MAX_WIDTH;
+		fsize->stepwise.step_width = 4;
+		fsize->stepwise.min_height = 1;
+		fsize->stepwise.max_height = CIF_TAP_MAX_LINES;
+		fsize->stepwise.step_height = 1;
+		return 0;
+	}
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise.min_width = CIF_MIN_WIDTH;
@@ -522,6 +688,13 @@ static int rkcif_stream_link_validate(struct media_link *link)
 
 	if (!media_entity_remote_source_pad_unique(link->sink->entity))
 		return -ENOTCONN;
+
+	/*
+	 * The tap has no stream on the interface's source pad to compare
+	 * with: the sensor's frame descriptor is checked when it starts.
+	 */
+	if (rkcif_stream_is_tap(stream))
+		return 0;
 
 	sd = media_entity_to_v4l2_subdev(link->source->entity);
 
@@ -683,6 +856,9 @@ rkcif_stream_find_output_fmt(struct rkcif_stream *stream, bool ret_def,
 		if (fmt->fourcc == pixelfmt)
 			return fmt;
 	}
+
+	if (stream->meta_fmt && stream->meta_fmt->fourcc == pixelfmt)
+		return stream->meta_fmt;
 
 	if (ret_def)
 		return &stream->out_fmts[0];

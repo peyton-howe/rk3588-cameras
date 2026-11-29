@@ -322,6 +322,23 @@ static const struct rkcif_output_fmt mipi_out_fmts[] = {
 	},
 };
 
+/*
+ * Embedded data tap on ID1 (not in mipi_out_fmts, so ID0 and the image
+ * formats are unchanged): DT 0x12 written as received (RAW8, no unpack), so
+ * a line holds the sensor's RAW10-packed embedded bytes, e.g. the IMX708
+ * PDAF line.
+ */
+static const struct rkcif_output_fmt mipi_meta_out_fmt = {
+	.fourcc = V4L2_META_FMT_GENERIC_CSI2_10,
+	.mbus_code = MEDIA_BUS_FMT_META_10,
+	.depth = 10,
+	.cplanes = 1,
+	.mipi = {
+		.dt = MIPI_CSI2_DT_EMBEDDED_8B,
+		.type = RKCIF_MIPI_TYPE_RAW8,
+	},
+};
+
 static const struct rkcif_input_fmt mipi_in_fmts[] = {
 	/* YUV formats */
 	{
@@ -744,6 +761,8 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
 	const struct rkcif_mipi_match_data *match_data;
 	struct v4l2_subdev_state *state;
 	u32 ctrl0 = 0, ctrl1 = 0, int_temp = 0, int_mask = 0, vlw = 0;
+	bool tap = rkcif_stream_is_tap(stream);
+	unsigned long flags;
 	u16 height, width;
 	int ret = -EINVAL;
 
@@ -758,6 +777,10 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
 	width = stream->pix.width;
 	vlw = stream->pix.plane_fmt[0].bytesperline;
 
+	/* RAW8 capture of the tap: the hardware counts bytes, not samples */
+	if (tap)
+		width = rkcif_stream_tap_line_bytes(stream);
+
 	match_data = stream->rkcif->match_data->mipi;
 	if (match_data->mipi_ctrl0)
 		ctrl0 = match_data->mipi_ctrl0(stream, active_out_fmt);
@@ -767,13 +790,27 @@ static int rkcif_mipi_start_streaming(struct rkcif_stream *stream)
 	int_mask |= RKCIF_MIPI_INT_FRAME0_END(stream->id);
 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
 
+	spin_lock_irqsave(&interface->int_lock, flags);
+
 	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
 	int_temp |= int_mask;
 	rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
 
-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
-	int_temp &= ~int_mask;
-	rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
+	/*
+	 * The tap can start while ID0 runs: clear only its own stale frame
+	 * ends (write one to clear, as the interrupt handler does), not a
+	 * pending frame end of ID0, which would put ID0's ping-pong out of
+	 * step.
+	 */
+	if (tap) {
+		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_mask);
+	} else {
+		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+		int_temp &= ~int_mask;
+		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
+	}
+
+	spin_unlock_irqrestore(&interface->int_lock, flags);
 
 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_FRAME0_VLW_Y, vlw);
 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_FRAME1_VLW_Y, vlw);
@@ -807,19 +844,29 @@ static void rkcif_mipi_stop_streaming(struct rkcif_stream *stream)
 {
 	struct rkcif_interface *interface = stream->interface;
 	u32 int_temp = 0, int_mask = 0;
+	unsigned long flags;
 
 	rkcif_mipi_stream_write(stream, RKCIF_MIPI_CTRL0, 0);
 
 	int_mask |= RKCIF_MIPI_INT_FRAME0_END(stream->id);
 	int_mask |= RKCIF_MIPI_INT_FRAME1_END(stream->id);
 
+	spin_lock_irqsave(&interface->int_lock, flags);
+
 	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTEN);
 	int_temp &= ~int_mask;
 	rkcif_mipi_write(interface, RKCIF_MIPI_INTEN, int_temp);
 
-	int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
-	int_temp &= ~int_mask;
-	rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
+	/* As in start: the tap must not clear a frame end of ID0 */
+	if (rkcif_stream_is_tap(stream)) {
+		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_mask);
+	} else {
+		int_temp = rkcif_mipi_read(interface, RKCIF_MIPI_INTSTAT);
+		int_temp &= ~int_mask;
+		rkcif_mipi_write(interface, RKCIF_MIPI_INTSTAT, int_temp);
+	}
+
+	spin_unlock_irqrestore(&interface->int_lock, flags);
 
 	stream->stopping = false;
 }
@@ -890,6 +937,7 @@ int rkcif_mipi_register(struct rkcif_device *rkcif)
 		interface->in_fmts_num = ARRAY_SIZE(mipi_in_fmts);
 		interface->set_crop = rkcif_mipi_set_crop;
 		interface->streams_num = 0;
+		spin_lock_init(&interface->int_lock);
 		ret = rkcif_interface_register(rkcif, interface);
 		if (ret)
 			continue;
@@ -901,6 +949,8 @@ int rkcif_mipi_register(struct rkcif_device *rkcif)
 			stream->interface = interface;
 			stream->out_fmts = mipi_out_fmts;
 			stream->out_fmts_num = ARRAY_SIZE(mipi_out_fmts);
+			stream->meta_fmt = (j == RKCIF_ID1) ?
+					   &mipi_meta_out_fmt : NULL;
 			stream->queue_buffer = rkcif_mipi_queue_buffer;
 			stream->start_streaming = rkcif_mipi_start_streaming;
 			stream->stop_streaming = rkcif_mipi_stop_streaming;
