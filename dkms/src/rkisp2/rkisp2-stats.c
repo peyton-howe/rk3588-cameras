@@ -739,6 +739,10 @@ static void rkisp2_stats_af_read(struct rkisp2_device *rkisp2,
 		af->highlit_cnt_winb += rkisp2_read_core(rkisp2, core,
 					ISP3X_RAWAF_HIGHLIT_CNT_WINB);
 
+		/* rawaf_grid=N (temporary V8 A/B): cells stay 0. */
+		if (!grid)
+			continue;
+
 		for (i = 0; i < RKISP2_AF_GRID_NUM; i++) {
 			dst = i;
 			if (rkisp2_is_unite(rkisp2))
