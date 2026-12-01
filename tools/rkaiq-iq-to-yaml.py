@@ -74,6 +74,14 @@ Usage:
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest [--ae]
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest --af [--iq IQ.json]
   python3 -I tools/rkaiq-iq-to-yaml.py --selftest --tone [--iq IQ.json --golden DIR]
+  python3 -I tools/rkaiq-iq-to-yaml.py --iq IQ.json --out DIR --defaults
+  python3 -I tools/rkaiq-iq-to-yaml.py --selftest --defaults [--iq IQ.json]
+
+--defaults writes the rkaiq IQ defaults of the blocks that had fixture or
+non-rkaiq values: gic.yaml (agic v2 registers), bnr.yaml (bayer2dnr v2 +
+bayertnr v2 register rows by gain), lsc.yaml (lsc_v2 tables per illuminant),
+ccm.yaml (ccm_calib matrices), awb.yaml (wb_v21 colourGains) and goc.yaml
+(agamma 49-point curve). See DEF_ILL_CT for the illuminant colour temperatures.
 """
 
 import argparse
@@ -2057,7 +2065,364 @@ def af_selftest(check, iq_path):
               af_regs(af_tbl(json.load(open(iq_path)))) == r)
 
 
-def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None, af_mode=False):
+# ---------------------------------------------------------------------------
+# --defaults: GIC, BAYNR/BAY3D, LSC, CCM, AWB colour gains and gamma
+# ---------------------------------------------------------------------------
+#
+# rkaiq sources (branch merge-rkaiq-2026_09_08, values and interfaces only):
+#   GIC   algos/agic/rk_aiq_algo_agic_v2.cpp AgicProcessV21 + AgicGetProcResultV21
+#   BAYNR algos/abayer2dnr2/rk_aiq_abayer2dnr_algo_bayernr_v2.cpp
+#         bayer2dnr_init_params_json_V2 + select_params_by_ISO_V2 + fix_transfer_V2
+#   BAY3D algos/abayertnr2/rk_aiq_abayertnr_algo_bayertnr_v2.cpp
+#         bayertnr_init_params_json_V2 + select_params_by_ISO_V2 + fix_transfer_V2
+#   GOC   algos/agamma/rk_aiq_agamma_algo_v11.cpp (49 points, log, finalx4_dense_en)
+#   LSC   lsc_v2 tbl.tableAll (17x17 register gains, 1024 = 1.0)
+#   CCM   ccm_calib TuningPara.matrixAll, AWB wb_v21 lightSources standardGainValue
+#
+# rkaiq selects LSC/CCM/AWB data by illuminant (closest awbGain); the libcamera
+# Lsc, Ccm and Awb algorithms interpolate by colour temperature instead, so
+# each IQ illuminant is put at its standard CIE/industry colour temperature:
+DEF_ILL_CT = {'HZ': 2300, 'A': 2856, 'TL84': 4000, 'CWF': 4150,
+              'D50': 5003, 'D65': 6504, 'D75': 7504}
+
+GIC_FIELDS = ['min_grad_thr_dark2', 'min_grad_thr_dark1', 'min_busy_thre', 'dark_thre',
+              'max_cor_v_both', 'dark_thre_hi', 'max_cor_v', 'min_grad_thr2', 'min_grad_thr1',
+              'noise_base', 'diff_clip', 'kgrad2_dark', 'kgrad1_dark', 'strength_global_fix',
+              'dark_thre_step', 'kgrad2', 'kgrad1', 'gb_thre', 'gr_ratio', 'noise_scale']
+GIC_RANGE = {'min_grad_thr_dark2': 0x3ff, 'min_grad_thr_dark1': 0x3ff, 'min_busy_thre': 0x3ff,
+             'dark_thre': 0x7ff, 'max_cor_v_both': 0x3ff, 'dark_thre_hi': 0x7ff,
+             'max_cor_v': 0x3ff, 'min_grad_thr2': 0x3ff, 'min_grad_thr1': 0x3ff,
+             'noise_base': 0xfff, 'diff_clip': 0xffff, 'kgrad2_dark': 0xf, 'kgrad1_dark': 0xf,
+             'strength_global_fix': 0xff, 'dark_thre_step': 0xf, 'kgrad2': 0xf, 'kgrad1': 0xf,
+             'gb_thre': 0xf, 'gr_ratio': 0x3, 'noise_scale': 0x7f}
+
+
+def _log2r(v):
+    """(int)(log(double(v)) / log(2.0) + 0.5f)"""
+    return ci(math.log(float(v)) / math.log(2.0) + 0.5)
+
+
+def gic_regs(db, raw_bits=10):
+    """agic v2 at the IQ's ISO rows; refused unless every row is the same (then the
+    register set is gain independent). The imx708 sensor is 10 bit: mulBit 1."""
+    t = db['GicTuningPara']
+    d = t['GicData']
+    keys = [k for k in d if not k.endswith('_len') and k != 'ISO']
+    flat = all(len(set(d[k])) == 1 for k in keys)
+    if not flat:
+        sys.exit('agic_calib_v21: GicData rows differ by ISO; not supported')
+    p = {k: d[k][0] for k in keys}
+    mul = 1 << (raw_bits - 10) if raw_bits > 10 else 1
+    r = {}
+    r['min_grad_thr_dark2'] = p['min_grad_thr_dark2'] * mul
+    r['min_grad_thr_dark1'] = p['min_grad_thr_dark1'] * mul
+    r['min_busy_thre'] = p['min_busy_thre'] * mul
+    r['dark_thre'] = p['dark_thre'] * mul
+    r['max_cor_v_both'] = p['maxCorVboth'] * mul
+    r['dark_thre_hi'] = p['dark_threHi'] * mul
+    r['kgrad2_dark'] = _log2r(p['k_grad2_dark'])
+    r['kgrad1_dark'] = _log2r(p['k_grad1_dark'])
+    s = ci(f32(p['globalStrength']) * (1 << 7))
+    r['strength_global_fix'] = 7 + 1 if s > (1 << 7) - 1 else _log2r((1 << 7) - s)
+    r['dark_thre_step'] = _log2r(r['dark_thre_hi'] - r['dark_thre'])
+    r['kgrad2'] = _log2r(p['k_grad2'])
+    r['kgrad1'] = _log2r(p['k_grad1'])
+    r['gb_thre'] = _log2r(p['gb_thre'] * mul)
+    r['max_cor_v'] = p['maxCorV'] * mul
+    r['min_grad_thr1'] = p['min_grad_thr1'] * mul
+    r['min_grad_thr2'] = p['min_grad_thr2'] * mul
+    r['gr_ratio'] = t['gr_ration']
+    r['noise_scale'] = p['NoiseScale']
+    r['noise_base'] = p['NoiseBase'] * mul
+    r['diff_clip'] = p['diff_clip']
+    luma = [0, 128, 256, 384, 512, 640, 768, 896, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
+    sig = []
+    for a in luma:
+        n = f32(f32(p['noiseCurve_0']) * f32(math.sqrt(a)) + f32(p['noiseCurve_1']))
+        sig.append(ci(f32(max(n, 0.0)) * (1 << 7)))
+    r['sigma_y'] = sig
+    # the swaps at the end of AgicGetProcResultV21
+    for a, b in (('kgrad2_dark', 'kgrad2'), ('min_grad_thr_dark1', 'min_grad_thr1'),
+                 ('min_grad_thr_dark2', 'min_grad_thr2'), ('dark_thre_hi', 'dark_thre')):
+        if r[a] < r[b]:
+            r[a], r[b] = r[b], r[a]
+    for k, hi in GIC_RANGE.items():
+        if not 0 <= r[k] <= hi:
+            sys.exit('GIC %s = %d out of range' % (k, r[k]))
+    return r, t['enable']
+
+
+def bnr_rows(iq, snr='LSNR', max_gain=256.0):
+    """BAYNR + BAY3D register rows at the IQ ISO rows (gain = ISO / 50), strength 1."""
+    sc = scene(iq)
+    b2 = sc['bayer2dnr_v2']
+    bt = sc['bayertnr_v2']
+    c2 = b2['CalibPara']['Setting'][setting_idx(b2['CalibPara']['Setting'], snr)]['Calib_ISO']
+    t2 = b2['TuningPara']['Setting'][setting_idx(b2['TuningPara']['Setting'], snr)]['Tuning_ISO']
+    ct = bt['CalibPara']['Setting'][setting_idx(bt['CalibPara']['Setting'], snr)]['Calib_ISO']
+    tt = bt['TuningPara']['Setting'][setting_idx(bt['TuningPara']['Setting'], snr)]['Tuning_ISO']
+    isos = [r['iso'] for r in tt]
+    if [r['iso'] for r in t2] != isos or [r['iso'] for r in c2] != isos or \
+            [r['iso'] for r in ct] != isos:
+        sys.exit('bayer2dnr_v2 / bayertnr_v2 ISO rows differ')
+    lp = ct[0]['lumapoint']
+    for r in ct + c2:
+        if r['lumapoint'] != lp or r.get('lumapoint2', lp) != lp:
+            sys.exit('bayer NR luma points differ between rows')
+    rows = []
+    for i, iso in enumerate(isos):
+        gain = iso / ISO_PER_GAIN
+        if gain > max_gain:
+            break
+        a, b, c, t = c2[i], t2[i], ct[i], tt[i]
+        fs = f32(b['filter_strength'])
+        nr = {}
+        nr['gaussEn'] = 1 if b['gauss_guide'] != 0 else 0
+        nr['softthld'] = clip(ci(f32(fdiv(f32(fdiv(f32(b['ratio']), fs)), 1.0)) * 1024), 0, 0x3ff)
+        nr['bltfltStreng'] = clip(ci(f32(fs * 1.0) * (1 << 8)), 0, 0xfff)
+        nr['regW1'] = clip(ci(f32(f32(b['weight']) * 1.0) * (1 << 10)), 0, 0x3ff)
+        es = min(f32(f32(b['edgesofts']) * 1.0), 16.0)
+        w = []
+        for y, x in ((2, 2), (2, 0), (1, 1)):    # ypos/xpos[5..7], non-gray mode
+            t1 = f32(fdiv(f32(y * y + x * x), f32(2 * es * es)))
+            w.append(clip(ci(f32(expf(-t1) * (1 << 10))), 0, 0x3ff))
+        nr['weitD'] = w
+        nr['sigmaY'] = [clip(ci(f32(v)), 0, 0xffff) for v in a['sigma']]
+        d3 = {}
+        lo_en, hi_en = t['lo_enable'] > 0.5, t['hi_enable'] > 0.5
+        d3['lobypassEn'] = int(not lo_en)
+        d3['hibypassEn'] = int(not hi_en)
+        d3['hichnsplitEn'] = int(not lo_en)
+        d3['hiabsPossel'] = int(not lo_en)
+        d3['himedBypassEn'] = int(not t['hi_med_en'] > 0.5)
+        d3['higausBypassEn'] = int(not t['hi_gslum_en'] > 0.5)
+        d3['lomedBypassEn'] = int(not t['lo_med_en'] > 0.5)
+        d3['logaus5BypassEn'] = int(not t['lo_gsbay_en'] > 0.5)
+        d3['logaus3BypassEn'] = int(not t['lo_gslum_en'] > 0.5)
+        d3['softwgt'] = clip(ci(f32(t['soft_threshold_ratio']) * (1 << 10)), 0, 0x3ff)
+        d3['hidifTh'] = clip(ci(f32(t['hidif_th'])), 0, 0xffff)
+        d3['glbpk2'] = clip(int(t['global_pksq']), 0, 0xfffffff)
+        d3['wgtlmt'] = clip(ci(f32(1.0 - f32(t['clipwgt'])) * (1 << 10)), 0, 0x3ff)
+        d3['wgtratio'] = clip(ci(f32(t['hi_wgt_comp']) * (1 << 10)), 0, 0x3ff) if hi_en else 0
+        d3['sig0Y'] = [clip(ci(f32(v)), 0, 0x3fff) for v in c['sigma']]
+        hs, ls = f32(t['hi_filter_strength']), f32(t['lo_filter_strength'])
+        d3['sig1Y'] = [clip(ci(f32(f32(f32(v) * hs) * 1.0)), 0, (1 << 14) - 1) for v in c['hi_sigma']]
+        d3['sig2Y'] = [clip(ci(f32(f32(f32(v) * ls) * 1.0)), 0, (1 << 10) - 1) for v in c['lo_sigma']]
+        rows.append({'gain': gain, 'iso': iso, 'baynr': nr, 'bay3d': d3})
+    return lp, rows, b2['TuningPara']['enable'], bt['TuningPara']['enable']
+
+
+def goc_curve(iq):
+    g = scene(iq)['agamma_calib_V30']['GammaTuningPara']
+    cur = [clip(int(v), 0, 4095) for v in g['Gamma_curve']]
+    if len(cur) != 49:
+        sys.exit('agamma_calib_V30: expected 49 points, got %d' % len(cur))
+    return cur, g['Gamma_en'], g['Gamma_out_offset']
+
+
+def lsc_sets(iq, vig=100):
+    l = scene(iq)['lsc_v2']
+    res = l['common']['resolutionAll'][0]
+    xs, ys = res['lsc_sect_size_x'], res['lsc_sect_size_y']
+    w, h = (int(v) for v in res['name'].split('x'))
+    if len(xs) != 16 or len(ys) != 16 or sum(xs) != w or sum(ys) != h:
+        sys.exit('lsc_v2 sector sizes do not cover %s' % res['name'])
+    sets = []
+    for t in l['tbl']['tableAll']:
+        if t['resolution'] != res['name'] or t['vignetting'] != vig:
+            continue
+        ill = t['illumination']
+        if ill not in DEF_ILL_CT:
+            sys.exit('lsc_v2: no colour temperature for illuminant %s' % ill)
+        comp = {}
+        for k, n in (('r', 'lsc_samples_red'), ('gr', 'lsc_samples_greenR'),
+                     ('gb', 'lsc_samples_greenB'), ('b', 'lsc_samples_blue')):
+            v = [int(x) for x in t[n]['uCoeff']]
+            if len(v) != 289 or not all(0 <= x <= 0x1fff for x in v):
+                sys.exit('lsc_v2 %s %s: bad table' % (t['name'], n))
+            comp[k] = v
+        sets.append((DEF_ILL_CT[ill], t['name'], comp))
+    sets.sort()
+    return [x / w for x in xs], [y / h for y in ys], sets, l['common']['enable'], res['name']
+
+
+def ccm_sets(iq, sat=100):
+    m = scene(iq)['ccm_calib']['TuningPara']['matrixAll']
+    out = []
+    for e in m:
+        if e['saturation'] != sat:
+            continue
+        out.append((DEF_ILL_CT[e['illumination']], e['name'], e['ccMatrix'], e['ccOffsets']))
+    out.sort()
+    return out
+
+
+def awb_gains(iq):
+    out = []
+    for ls in scene(iq)['wb_v21']['autoPara']['lightSources']:
+        g = ls['standardGainValue']   # [R, Gr, Gb, B]
+        out.append((DEF_ILL_CT[ls['name']], ls['name'], g[0], g[3]))
+    out.sort()
+    return out
+
+
+def _yl(v):
+    return '[ ' + ', '.join(str(x) for x in v) + ' ]'
+
+
+def defaults_yaml(iq, raw, iq_path):
+    meta = 'Source IQ: %s\n#   sha256 %s' % (os.path.basename(iq_path), hashlib.sha256(raw).hexdigest())
+    hdr = '# Generated by tools/rkaiq-iq-to-yaml.py --defaults (rk3588-cameras). Do not edit by hand.\n# %s\n' % meta
+    files = {}
+
+    r, en = gic_regs(scene(iq)['agic_calib_v21'])
+    y = [hdr + '# rkaiq agic v2 (AgicProcessV21 + AgicGetProcResultV21), 10 bit raw, every\n'
+         '#   IQ ISO row equal so one register set. The IQ has enable %d; the block is\n'
+         '#   kept on (enabled: true) to verify it works.' % en,
+         '  - GreenImbalanceCorrection:',
+         '      enabled: true',
+         '      registers:']
+    for k in GIC_FIELDS:
+        y.append('        %s: %d' % (camel(k), r[k]))
+    y.append('        sigmaY: %s' % _yl(r['sigma_y']))
+    files['gic.yaml'] = '\n'.join(y) + '\n'
+
+    lp, rows, en2, en3 = bnr_rows(iq)
+    y = [hdr + '# rkaiq bayer2dnr v2 (BAYNR) and bayertnr v2 (BAY3D), Setting LSNR, strength 1,\n'
+         '#   register values at the IQ ISO rows, gain = ISO / 50 (rkaiq isoGain).\n'
+         '#   IQ enable: bayer2dnr %d, bayertnr %d. The IPA interpolates numbers linearly in\n'
+         '#   gain and takes the *En/*Bypass flags from the nearer row (rkaiq: lerp > 0.5).\n'
+         '#   HighQuality multiplies BAY3D sig1Y/sig2Y by hqStrength (rkaiq fStrength).' % (en2, en3),
+         '  - BayerNoiseReduction:',
+         '      enabled: true',
+         '      hqStrength: 2.0',
+         '      lumaPoints: %s' % _yl(lp),
+         '      rows:']
+    for row in rows:
+        y.append('        - gain: %g               # ISO %d' % (row['gain'], row['iso']))
+        for blk in ('baynr', 'bay3d'):
+            y.append('          %s:' % blk)
+            for k, v in row[blk].items():
+                y.append('            %s: %s' % (k, _yl(v) if isinstance(v, list) else v))
+    files['bnr.yaml'] = '\n'.join(y) + '\n'
+
+    xs, ys, sets, en, res = lsc_sets(iq)
+    y = [hdr + '# rkaiq lsc_v2 %s tables at vignetting 100 (rkaiq at gains 1..4), one per\n'
+         '#   IQ illuminant at its colour temperature (%s).\n'
+         '#   IQ enable %d.' % (res, ', '.join('%s %d' % (n, c) for n, c in sorted(DEF_ILL_CT.items(), key=lambda x: x[1])), en),
+         '  - LensShadingCorrection:',
+         '      x-size: %s' % _yl('%g' % v for v in xs),
+         '      y-size: %s' % _yl('%g' % v for v in ys),
+         '      sets:']
+    for ct, name, comp in sets:
+        y.append('        - ct: %d                # %s' % (ct, name))
+        for k in ('r', 'gr', 'gb', 'b'):
+            y.append('          %s: [' % k)
+            for i in range(17):
+                y.append('               ' + ', '.join(str(v) for v in comp[k][i * 17:(i + 1) * 17]) + ',')
+            y.append('             ]')
+    files['lsc.yaml'] = '\n'.join(y) + '\n'
+
+    y = [hdr + '# rkaiq ccm_calib matrixAll at saturation 100 (rkaiq at gains 1..4), one per\n'
+         '#   illuminant at its colour temperature.',
+         '  - Ccm:',
+         '      ccms:']
+    for ct, name, m, off in ccm_sets(iq):
+        y.append('        - ct: %d                # %s' % (ct, name))
+        y.append('          offsets: %s' % _yl(int(o) for o in off))
+        y.append('          ccm: %s' % _yl('%g' % v for v in m))
+    files['ccm.yaml'] = '\n'.join(y) + '\n'
+
+    y = [hdr + '# rkaiq wb_v21 lightSources standardGainValue [R, Gr, Gb, B] -> gains [R, B],\n'
+         '#   one per illuminant at its colour temperature (the Awb colourGains curve).',
+         '      colourGains:']
+    for ct, name, r_, b_ in awb_gains(iq):
+        y.append('        - ct: %d                # %s' % (ct, name))
+        y.append('          offsets: [ 0, 0, 0 ]')
+        y.append('          gains: [ %g, %g ]' % (r_, b_))
+    files['awb.yaml'] = '\n'.join(y) + '\n'
+
+    cur, en, off = goc_curve(iq)
+    if off != 0:
+        sys.exit('agamma_calib_V30: Gamma_out_offset %d not supported' % off)
+    files['goc.yaml'] = (hdr + '# rkaiq agamma v11 (ISP30): 49 points, logarithmic segments, last\n'
+                         '#   four 512 segments split in eight 256 (finalx4_dense_en). IQ Gamma_en %d.\n'
+                         '#   gamma is the nominal Gamma control value; the curve is used while the\n'
+                         '#   Gamma control keeps it.\n'
+                         '  - GammaOutCorrection:\n      gamma: 2.2\n      curve: %s\n' % (en, _yl(cur)))
+    return files
+
+
+def defaults_selftest(check, iq_path):
+    gic = {'GicTuningPara': {'enable': 0, 'gr_ration': 0, 'GicData': {
+        'ISO': [50, 100], 'min_busy_thre': [40, 40], 'min_grad_thr1': [16, 16],
+        'min_grad_thr2': [8, 8], 'k_grad1': [64, 64], 'k_grad2': [2, 2], 'gb_thre': [32, 32],
+        'maxCorV': [10, 10], 'maxCorVboth': [20, 20], 'dark_thre': [120, 120],
+        'dark_threHi': [240, 240], 'k_grad1_dark': [64, 64], 'k_grad2_dark': [2, 2],
+        'min_grad_thr_dark1': [16, 16], 'min_grad_thr_dark2': [8, 8], 'noiseCurve_0': [0, 0],
+        'noiseCurve_1': [0, 0], 'NoiseScale': [0, 0], 'NoiseBase': [0, 0],
+        'globalStrength': [1, 1], 'diff_clip': [32767, 32767]}}}
+    r, en = gic_regs(gic)
+    check('GIC: imx708 IQ registers', [r[k] for k in GIC_FIELDS] ==
+          [8, 16, 40, 120, 20, 240, 10, 8, 16, 0, 32767, 1, 6, 8, 7, 1, 6, 5, 0, 0]
+          and r['sigma_y'] == [0] * 15 and en == 0)
+    g2 = json.loads(json.dumps(gic))
+    g2['GicTuningPara']['GicData']['globalStrength'] = [0.5, 0.5]
+    check('GIC: globalStrength 0.5 -> log2(128 - 64) = 6', gic_regs(g2)[0]['strength_global_fix'] == 6)
+    g2['GicTuningPara']['GicData']['dark_thre'] = [120, 100]
+    try:
+        gic_regs(g2)
+        check('GIC: refuses ISO-dependent rows', False)
+    except SystemExit:
+        check('GIC: refuses ISO-dependent rows', True)
+    check('ISO 50 is gain 1', ISO_PER_GAIN == 50)
+    if not iq_path:
+        print('SKIP --defaults IQ checks (give --iq)')
+        return
+    raw = open(iq_path, 'rb').read()
+    iq = json.loads(raw)
+    lp, rows, _, _ = bnr_rows(iq)
+    check('BNR: 9 rows gain 1..256', [x['gain'] for x in rows] == [1, 2, 4, 8, 16, 32, 64, 128, 256])
+    r8 = rows[4]  # ISO 800
+    check('BNR ISO 800: baynr regW1 1023, bltflt 256, softthld 10, gauss 0',
+          (r8['baynr']['regW1'], r8['baynr']['bltfltStreng'], r8['baynr']['softthld'],
+           r8['baynr']['gaussEn']) == (1023, 256, 10, 0))
+    check('BNR ISO 800: bay3d sig1Y[0] = int(405 x 1.2) = 486, sig2Y[0] = int(32 x 1.2) = 38',
+          r8['bay3d']['sig1Y'][0] == 486 and r8['bay3d']['sig2Y'][0] == 38)
+    check('BNR ISO 50: lo off -> lobypass/hichnsplit/hiabsPossel 1',
+          (rows[0]['bay3d']['lobypassEn'], rows[0]['bay3d']['hichnsplitEn'],
+           rows[0]['bay3d']['hiabsPossel'], rows[0]['bay3d']['hibypassEn']) == (1, 1, 1, 0))
+    check('BNR ISO 12800: hi off -> hibypass 1, wgtratio 0',
+          rows[8]['bay3d']['hibypassEn'] == 1 and rows[8]['bay3d']['wgtratio'] == 0)
+    check('BNR: wgtlmt 0x3ff (clipwgt 0)', all(x['bay3d']['wgtlmt'] == 0x3ff for x in rows))
+    check('BNR: edgesofts 2 weitD = exp(-1, -0.5, -0.25) x 1024',
+          r8['baynr']['weitD'] == [376, 621, 797])
+    xs, ys, sets, _, _ = lsc_sets(iq)
+    check('LSC: 16 sectors of 1/16, 7 sets', xs == [0.0625] * 16 and ys == [0.0625] * 16
+          and len(sets) == 7)
+    check('LSC: sets sorted by ct, unique', [s[0] for s in sets] == sorted({s[0] for s in sets}))
+    check('LSC: A_100 r[0] 5021', [s for s in sets if s[1].endswith('_A_100')][0][2]['r'][0] == 5021)
+    cc = ccm_sets(iq)
+    check('CCM: 7 matrices, A_100 row 0 1.4463, 0.1007, -0.547',
+          len(cc) == 7 and [c for c in cc if c[1] == 'A_100'][0][2][:3] == [1.4463, 0.1007, -0.547])
+    aw = awb_gains(iq)
+    check('AWB: 7 gains, D65 2.4634 / 1.7345',
+          len(aw) == 7 and [a for a in aw if a[1] == 'D65'][0][2:] == (2.4634, 1.7345))
+    cur, en, off = goc_curve(iq)
+    check('GOC: 49 points 0..4095, monotonic', len(cur) == 49 and cur[0] == 0 and
+          cur[-1] == 4095 and all(b >= a for a, b in zip(cur, cur[1:])))
+    files = defaults_yaml(iq, raw, iq_path)
+    check('yaml: 6 snippets', sorted(files) ==
+          ['awb.yaml', 'bnr.yaml', 'ccm.yaml', 'gic.yaml', 'goc.yaml', 'lsc.yaml'])
+    check('yaml: lsc 7 x 4 tables of 17 rows',
+          files['lsc.yaml'].count('\n               ') == 7 * 4 * 17)
+
+
+DEFAULT_FILES = ('gic.yaml', 'bnr.yaml', 'lsc.yaml', 'ccm.yaml', 'awb.yaml', 'goc.yaml')
+
+
+def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None, af_mode=False,
+             defaults_mode=False):
     fails = []
 
     def check(name, ok):
@@ -2112,6 +2477,9 @@ def selftest(ae_mode, tone_mode=False, iq_path=None, golden=None, af_mode=False)
     if af_mode:
         af_selftest(check, iq_path)
 
+    if defaults_mode:
+        defaults_selftest(check, iq_path)
+
     print('SELFTEST %s (%d failed)' % ('FAIL' if fails else 'PASS', len(fails)))
     return 1 if fails else 0
 
@@ -2147,20 +2515,34 @@ def main():
                     help='Af: write af.yaml (the Af measure register values) instead')
     ap.add_argument('--af-variant', choices=('iq', 'demo'), default='iq',
                     help='--af: iq (default, meascfg_tbl[0]) or demo (p3_af fallback, af-demo.yaml)')
+    ap.add_argument('--defaults', action='store_true',
+                    help='GIC, BAYNR/BAY3D, LSC, CCM, AWB gains, gamma: write the --defaults snippets')
     ap.add_argument('--golden', help='--tone --selftest: dir of the stage-5/--ae outputs to diff')
     ap.add_argument('--selftest', action='store_true',
                     help='offline checks (add --ae for AE, --tone [--iq IQ --golden DIR] for tone)')
     a = ap.parse_args()
 
-    if sum((a.ae, a.tone, a.af)) > 1:
-        ap.error('--ae, --tone and --af are separate runs')
+    if sum((a.ae, a.tone, a.af, a.defaults)) > 1:
+        ap.error('--ae, --tone, --af and --defaults are separate runs')
     if a.selftest:
-        return selftest(a.ae, a.tone, a.iq if (a.tone or a.af) else None, a.golden, a.af)
+        return selftest(a.ae, a.tone, a.iq if (a.tone or a.af or a.defaults) else None, a.golden,
+                        a.af, a.defaults)
     if not a.iq:
         ap.error('--iq is required')
 
     raw = open(a.iq, 'rb').read()
     iq = json.loads(raw)
+
+    if a.defaults:
+        if not a.out:
+            ap.error('--out is required with --defaults')
+        files = defaults_yaml(iq, raw, a.iq)
+        os.makedirs(a.out, exist_ok=True)
+        for fn in DEFAULT_FILES:
+            with open(os.path.join(a.out, fn), 'w') as f:
+                f.write(files[fn])
+            print('wrote %s' % os.path.join(a.out, fn))
+        return 0
 
     if a.af:
         if not a.out:
