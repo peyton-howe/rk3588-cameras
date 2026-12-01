@@ -129,11 +129,26 @@ set `VAR_DIR` to the variants directory).
 - Validators: validate10 `76b7436`, presweep `a0c981f`. Coverage map:
   `hw-block-coverage.md`.
 
+## Functional verification (Dec 1, 750 MHz)
+
+- Board: libcamera `4f1de568` (GOC fix) on top of `1f4a529a`/`2b3d763f`; link 750 MHz.
+- Functional verification is COMPLETE at 750 MHz except the parked blocks. Final map
+  (`hw-block-coverage.md`): 53 VERIFIED-750, 5 PARKED (CAC, LDCH, HDRMGE, CAC/LDCH
+  mesh DMA, unite), 1 NOT SUPPORTED (SP: the pipeline opens mainpath only), 1 NOT
+  COVERED (CSI link counters).
+- Evidence: `lastgaps.md` (BLS stats, CROP, SP, AE_LITE), `thr750.md` (3DNR throughput,
+  full-res BAY3D DMA), `sweep-750*.md`, `gic-rerun2.md`.
+- Validator fixes (`98e3865`): thr750 gates rawrd_frameloss on in-stream sequence gaps;
+  AE_LITE settle window is the last 10 frames up to frame 120, +-10 %.
+- Known issues: libcamera ~130 ms stall early in a 172 fps 3DNR-Fast stream
+  (`lastgaps-thr-triage.md`); idle hang after the PDAF P1 run (unexplained);
+  CSI payload errors have no HW counter; 1002 MHz needs a better cable.
+
 ## NEXT-STEPS
 
-1. Tonight: dark-night checks plus soak.
-2. Tomorrow: lit 750 MHz sweep (`sweep-750-plan.md`).
-3. Then FORK_SHA bump and branch cleanup (Peyton: later).
+1. New cable, then 1002 MHz re-baseline (V8 200 fps, 3DNR throughput gates).
+2. libcamera early-stream stall investigation.
+3. FORK_SHA bump and branch cleanup (Peyton: later).
 4. Parked items below.
 
 ## Parked
