@@ -1,8 +1,10 @@
 # Phase 6 (libcamera rkisp2 IPA) status and next steps
 
-Updated 2026-11-29. Everything is local: no pushes, no PRs. Kernel repo branch
-`rkisp2-isp30-unite-flag`, HEAD `cad91a7` (FORK_SHA bump). libcamera branch
-`rkisp2-isp30`, tip `b9b41ce3`.
+Updated 2026-11-30. Everything is local: no pushes, no PRs. Stage 8 was accepted
+on kernel branch `rkisp2-isp30-unite-flag` (`cad91a7` FORK_SHA bump, `5998dbe` docs).
+All later PDAF and defaults work is on `rkisp2-isp30-pdaf` in both repos (libcamera
+branch `rkisp2-isp30-pdaf`, tip `cddc5ff8` refine at last report). FORK_SHA is
+still `b9b41ce3`.
 
 ## Pinned fork
 
@@ -110,10 +112,29 @@ The phase 6 board validators (`validate23.sh`, `validate3b.sh`, `validate4`-`val
 reads variant YAMLs from `VAR_DIR` (default `../stage7-variants`, not in this repo;
 set `VAR_DIR` to the variants directory).
 
+## Since stage 8 (Nov 29-30; details in round2/ files)
+
+- PDAF: kernel K1 `ed2f9cb`, K2 `18e904b`; libcamera L1-L3 plus fixes through
+  `cddc5ff8` (refine). R1 and R2 functional PASS (`pdaf-r1d.md`, `pdaf-r2d.md`).
+  Speed analysis: `pdaf-speed-analysis.md`; design notes `pdaf-impl-notes.md`.
+- CSI lane-1 bit errors at 1002 MHz found (`blacklines-investigation.md`). The link
+  now runs 750 MHz: 172 fps binned, 45 fps full. A faster cable is pending; V8
+  gates are held until then. Block audit at 750: `hw-audit-750.md`.
+- DPCC re-enabled and retuned to the rkaiq IQ set1 (libcamera `3002f5ae`; hf 0.969
+  PASS). FCQueue stats-ahead fix `55b66119`.
+- GOAL (Peyton, Nov 30): verify every HW block works, not best tuning. Validator
+  change `472eeec`: gates test function, quality metrics are info.
+- rkaiq defaults for GIC/BNR/LSC/CCM/AWB/gamma (libcamera `2b3d763f`, not
+  board-tested); `rkaiq-iq-to-yaml.py --defaults` is `653358d`.
+- Validators: validate10 `76b7436`, presweep `a0c981f`. Coverage map:
+  `hw-block-coverage.md`.
+
 ## NEXT-STEPS
 
-1. PDAF phase: start from the RPi imx708 PDAF (research: round2 `pdaf-rkaiq-research.md`).
-2. Parked items below.
+1. Tonight: dark-night checks plus soak.
+2. Tomorrow: lit 750 MHz sweep (`sweep-750-plan.md`).
+3. Then FORK_SHA bump and branch cleanup (Peyton: later).
+4. Parked items below.
 
 ## Parked
 
