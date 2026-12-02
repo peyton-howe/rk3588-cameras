@@ -2365,11 +2365,12 @@ def defaults_yaml(iq, raw, iq_path):
     y = [hdr + '# rkaiq cac_v10 (algos/acac/cac_adaptor.cpp): IQ enable %d, psf_path %s.\n'
          '#   strength_table x 128 = registers %s.\n'
          '#   The IQ ships no PSF table for this sensor, so psf is identity (every\n'
-         '#   stored tap 0). The block is kept on (enabled: true) to verify it works;\n'
-         '#   with zero strength it corrects nothing.'
+         '#   stored tap 0). enabled follows the IQ enable: CAC stalled the readback\n'
+         '#   path on the board (validate12, Dec 1), so it stays off until proven;\n'
+         '#   validate12 (cac12.py ident) turns it on to test it.'
          % (c['enable'], c['psf_path'] or '-', _yl(c['regs'])),
          '  - ChromaticAberrationCorrection:',
-         '      enabled: true',
+         '      enabled: %s' % ('true' if c['enable'] else 'false'),
          '      bypass: %s' % ('true' if c['bypass'] else 'false'),
          '      psfShiftBits: %d' % c['psf_shift_bits']]
     if c['center_en']:
@@ -2454,7 +2455,7 @@ def defaults_selftest(check, iq_path):
           and c['regs'] == [0] * 22)
     check('yaml: 7 snippets', sorted(files) ==
           ['awb.yaml', 'bnr.yaml', 'cac.yaml', 'ccm.yaml', 'gic.yaml', 'goc.yaml', 'lsc.yaml'])
-    check('yaml: cac on, identity psf', 'enabled: true' in files['cac.yaml']
+    check('yaml: cac off (IQ enable 0), identity psf', 'enabled: false' in files['cac.yaml']
           and 'psf: identity' in files['cac.yaml'])
     check('yaml: lsc 7 x 4 tables of 17 rows',
           files['lsc.yaml'].count('\n               ') == 7 * 4 * 17)
