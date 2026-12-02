@@ -3341,6 +3341,40 @@ module_param_cb(cac_exp, &rkisp2_cac_exp_ops, &cac_exp, 0644);
 MODULE_PARM_DESC(cac_exp,
 		 "CAC enable experiment: 0 vendor v3x (default), 1 +CAC_CTRL bit 31, 2 +bit 31 and LUT_MODE(3)");
 
+/*
+ * Mesh pre-read priming (CAC and LDCH, rkisp2_params_lut_prime()).
+ *
+ * Both modules take their mesh from the MI LUT read DMA, which pre-reads it
+ * "when en and isp force upd or frame end" (vendor rkisp.c:929-931). The
+ * pre-read is armed by an update that finds the module enable already in
+ * the shadow register: vendor enables them in the first params, before the
+ * ISP starts (isp_params_v3x.c rkisp_params_first_cfg_v3x(); rkisp.c
+ * 2378-2384), so the first frame end pre-reads, and vendor's multi-sensor
+ * guard sets bit 0 while bit 0 is already latched (rkisp.c:929-941). This
+ * driver enables CAC/LDCH in a running stream: the one forced update of
+ * that application latches EN and the base together, so nothing pre-reads
+ * before the first CAC/LDCH frame. The board fits that (not proven):
+ * CAC_CTRL bit 31, which only the hardware sets (taken here as "mesh
+ * loaded"), is clear when the enabling block is written and set by the
+ * time the first CAC frame has hung (cac_ev slots 0 and 15, cacldch-e65b
+ * cac-base); only the first CAC frame of a stream hangs; LDCH hits MAP_ERR
+ * right after its first frame in every ldch_mode and with every mesh.
+ *
+ * Y (default): an application that enables CAC or LDCH or programs a new
+ * mesh gets a second forced update, at the readback idle point, after the
+ * one that latched EN and the base, and waits up to RKISP2_LUT_PRIME_US for
+ * ISP_RIS FETCH_LUT_END before the next read can start. N: e659236
+ * behaviour. Read at every such application; nothing happens with CAC and
+ * LDCH off, and not for the stream-start (pre-queued) parameters.
+ */
+static bool lut_prime = true;
+module_param(lut_prime, bool, 0644);
+MODULE_PARM_DESC(lut_prime,
+		 "Prime the CAC/LDCH mesh pre-read with a second forced update on enable or new mesh (default Y)");
+
+#define RKISP2_LUT_PRIME_US		200
+#define RKISP2_LUT_PRIME_STEP_US	2
+
 /* The RKISP2_LDCH_F_* flags of one ldch_mode. */
 static u32 rkisp2_ldch_mode_flags(u32 mode)
 {
@@ -3615,6 +3649,9 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	}
 	mesh->ctrl = ctrl;
 	mesh->live = true;
+	/* enable or new mesh: prime the pre-read (rkisp2_params_lut_prime()) */
+	if (!same)
+		params->lut_prime = true;
 	rkisp2_cac_trace(params, RKISP2_CAC_EV_BLOCK |
 			 (same ? RKISP2_CAC_EV_SAME : 0), before,
 			 rkisp2_read(rkisp2, ISP3X_CAC_CTRL),
@@ -3646,6 +3683,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 	const struct v4l2_rect *sink = &rkisp2->resizer_devs[RKISP2_MAINPATH].sink_size;
 	struct rkisp2_params_mesh *mesh = &params->ldch;
 	const struct rkisp2_dummy_buffer *buf;
+	bool prime = false;
 	u32 sts;
 
 	sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) & ~RKISP2_LDCH_STS_STATUS;
@@ -3693,6 +3731,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 			     rkisp2_ldch_vsize(sink->height));
 		params->ldch_exp.seq = params->apply_seq;
 		mesh->live = true;
+		prime = true;
 	}
 
 	if ((params->ldch_exp.flags & RKISP2_LDCH_F_TWO_STEP) &&
@@ -3704,6 +3743,9 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
 		     sts | ISP3X_LDCH_EN | rkisp2_params_ldch_force(params));
+	/* enable or new mesh: prime the pre-read (rkisp2_params_lut_prime()) */
+	if (prime || !params->ldch_on)
+		params->lut_prime = true;
 	params->ldch_on = true;
 }
 
@@ -3988,6 +4030,47 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 }
 
 /*
+ * Prime the CAC/LDCH mesh pre-read (module parameter lut_prime): the update
+ * of this application latched the module enable and the mesh base (@upd;
+ * forced now if the application had left it to the latch), and a second
+ * forced update, with EN already in the shadow, arms the pre-read. Then
+ * wait for the LUT fetch to end (ISP_RIS FETCH_LUT_END, cleared first), at
+ * most RKISP2_LUT_PRIME_US, so the next read starts on a loaded mesh. With
+ * the LDCH guard (ldch_mode GUARD) each update pulses LDCH_STS bit 0 itself.
+ */
+static void rkisp2_params_lut_prime(struct rkisp2_params *params, bool upd)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	struct rkisp2_lut_prime *p = &params->prime;
+	unsigned int us = 0;
+	bool done;
+
+	if (!upd) {
+		rkisp2_params_cfg_upd(params);
+		p->extra++;
+	}
+
+	rkisp2_write(rkisp2, RKISP2_CIF_ISP_ICR, ISP3X_FETCH_LUT_END);
+	rkisp2_params_cfg_upd(params);
+	for (;;) {
+		done = rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS) &
+		       ISP3X_FETCH_LUT_END;
+		if (done || us >= RKISP2_LUT_PRIME_US)
+			break;
+		udelay(RKISP2_LUT_PRIME_STEP_US);
+		us += RKISP2_LUT_PRIME_STEP_US;
+	}
+
+	p->n++;
+	if (done)
+		p->fetched++;
+	p->frame = rkisp2->isp.frame_sequence;
+	p->us = us;
+	p->cac = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
+	p->ldch = rkisp2_read(rkisp2, ISP3X_LDCH_STS);
+}
+
+/*
  * Two-step LDCH enable (ldch_mode flag TWO_STEP): the previous application
  * programmed the mesh with LDCH off; set the enable now, at the start of the
  * next frame-end application, before its blocks. A set MAP_ERR is written
@@ -4012,6 +4095,7 @@ static void rkisp2_params_ldch_prepare(struct rkisp2_params *params)
 		     (sts & ~RKISP2_LDCH_STS_STATUS) | ISP3X_LDCH_EN |
 		     rkisp2_params_ldch_force(params));
 	params->ldch_on = true;
+	params->lut_prime = true;
 	x->seq = params->apply_seq;
 }
 
@@ -4056,6 +4140,7 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 	size_t block_offset = 0;
 	size_t max_offset;
 	bool ldch_was_on = params->ldch_on;
+	bool upd = false;
 
 	buf->vb.sequence = params->rkisp2->isp.frame_sequence + 1;
 	cfg = buf->cfg;
@@ -4090,10 +4175,24 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
 	 * between two readback frames (the next frame start latches them) or
 	 * an LDCH mode says not to.
 	 */
-	if (params->rdbk_latch)
+	if (params->rdbk_latch) {
 		params->rdbk_latched++;
-	else if (!rkisp2_params_ldch_skip_upd(params, ldch_was_on))
+	} else if (!rkisp2_params_ldch_skip_upd(params, ldch_was_on)) {
 		rkisp2_params_cfg_upd(params);
+		upd = true;
+	}
+
+	/*
+	 * CAC/LDCH enabled or a new mesh: prime the pre-read, only between
+	 * frames (not for the stream-start parameters, which vendor applies
+	 * the same way before the ISP starts).
+	 */
+	if (params->lut_prime) {
+		params->lut_prime = false;
+		if (prio == RKISP2_PARAMS_CONFIG_PRIO_NONE &&
+		    READ_ONCE(lut_prime))
+			rkisp2_params_lut_prime(params, upd);
+	}
 
 	if (prio == RKISP2_PARAMS_CONFIG_PRIO_NONE)
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
@@ -4116,7 +4215,7 @@ static void rkisp2_params_configure(struct rkisp2_params *params,
  * kernel message; this shows whether MAP_ERR was already set at the end of
  * the last frame that completed. Debugfs regs/ldch prints the samples.
  */
-static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
+static void rkisp2_params_ldch_sample(struct rkisp2_params *params, bool wd)
 {
 	struct rkisp2_ldch_exp *x = &params->ldch_exp;
 	u32 frame, sts;
@@ -4132,7 +4231,7 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 
 	if (!(sts & ISP3X_LDCH_MAP_ERR))
 		return;
-	if (x->flags & RKISP2_LDCH_F_CLR_ERR) {
+	if (!wd && (x->flags & RKISP2_LDCH_F_CLR_ERR)) {
 		rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
 			     sts & ~ISP3X_LDCH_FORCE_UPD);
 		x->map_clr++;
@@ -4140,9 +4239,26 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 	if (!x->map_err++) {
 		x->map_err_frame = frame;
 		dev_warn(params->rkisp2->dev,
-			 "LDCH MAP_ERR at the end of frame %u (LDCH_STS 0x%08x, ldch_mode %u)\n",
-			 frame, sts, x->mode);
+			 "LDCH MAP_ERR %s frame %u (LDCH_STS 0x%08x, ldch_mode %u)\n",
+			 wd ? "in the stalled" : "at the end of", frame, sts,
+			 x->mode);
 	}
+}
+
+static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
+{
+	rkisp2_params_ldch_sample(params, false);
+}
+
+/*
+ * Readback watchdog fired on a frame that did not end (dmarx->lock held):
+ * sample LDCH_STS too. The stall frame never reaches the frame-end sample,
+ * so MAP_ERR set inside it was never counted (ldch_updates map_err 0 with
+ * LDCH_STS 0xe000000x in every stall dump). No write-back here.
+ */
+void rkisp2_params_ldch_wd(struct rkisp2_params *params)
+{
+	rkisp2_params_ldch_sample(params, true);
 }
 
 /*
@@ -4277,6 +4393,8 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	params->ldch.live = false;
 	params->cac.live = false;
 	memset(&params->cac_trace, 0, sizeof(params->cac_trace));
+	memset(&params->prime, 0, sizeof(params->prime));
+	params->lut_prime = false;
 	/*
 	 * HDR merge starts off in every stream, as vendor's CSI setup writes
 	 * the merge control for the input mode it finds (0 for one exposure).

@@ -458,6 +458,7 @@ static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
 	struct rkisp2_device *rkisp2 = m->private;
 	const struct rkisp2_ldch_exp *x = &rkisp2->params.ldch_exp;
 	const struct rkisp2_cac_trace *ct = &rkisp2->params.cac_trace;
+	const struct rkisp2_lut_prime *pr = &rkisp2->params.prime;
 	u32 i, n, first;
 	int ret;
 
@@ -484,6 +485,13 @@ static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
 			   RKISP2_MAX_REG_LENGTH, "ldch_trace",
 			   x->trace[i % RKISP2_LDCH_TRACE_LEN].frame,
 			   x->trace[i % RKISP2_LDCH_TRACE_LEN].sts);
+
+	/* Mesh pre-read priming (struct rkisp2_lut_prime), this or the last stream */
+	seq_printf(m, "%*s: n %u fetched %u extra %u frame %u us %u CAC_CTRL 0x%08x LDCH_STS 0x%08x\n",
+		   RKISP2_MAX_REG_LENGTH, "lut_prime", READ_ONCE(pr->n),
+		   READ_ONCE(pr->fetched), READ_ONCE(pr->extra),
+		   READ_ONCE(pr->frame), READ_ONCE(pr->us),
+		   READ_ONCE(pr->cac), READ_ONCE(pr->ldch));
 
 	/* CAC stall trace (struct rkisp2_cac_trace), this or the last stream */
 	seq_printf(m, "%*s: events %u cfg_upd %u live %d\n",

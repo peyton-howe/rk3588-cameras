@@ -570,6 +570,30 @@ struct rkisp2_ldch_exp {
 };
 
 /*
+ * struct rkisp2_lut_prime - mesh pre-read priming (module parameter
+ * lut_prime, rkisp2_params_lut_prime()), debugfs regs/ldch "lut_prime".
+ * Reset at stream start.
+ *
+ * @n:		primes issued (CAC or LDCH enabled, or a new mesh)
+ * @fetched:	of them, ISP_RIS FETCH_LUT_END (bit 30) came within the wait
+ * @extra:	of them, the application had left its update to the latch,
+ *		so the prime forced that one too
+ * @frame:	frame sequence of the last prime
+ * @us:		microseconds the last prime waited for FETCH_LUT_END
+ * @cac:	CAC_CTRL after the last prime's wait
+ * @ldch:	LDCH_STS after the last prime's wait
+ */
+struct rkisp2_lut_prime {
+	u32 n;
+	u32 fetched;
+	u32 extra;
+	u32 frame;
+	u32 us;
+	u32 cac;
+	u32 ldch;
+};
+
+/*
  * struct rkisp2_params - ISP input parameters device
  *
  * @vnode:			video node
@@ -656,6 +680,12 @@ struct rkisp2_params {
 	struct rkisp2_cac_trace cac_trace;
 	struct rkisp2_params_mesh ldch;
 	struct rkisp2_bay3d bay3d;
+	/*
+	 * A handler of this application enabled CAC or LDCH or programmed a
+	 * new mesh: rkisp2_params_configure() primes the mesh pre-read.
+	 */
+	bool lut_prime;
+	struct rkisp2_lut_prime prime;
 };
 
 /*
@@ -1021,6 +1051,7 @@ bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
+void rkisp2_params_ldch_wd(struct rkisp2_params *params);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
 
 /* TEMPORARY: hard IRQ time counters (isr_time module param). */
