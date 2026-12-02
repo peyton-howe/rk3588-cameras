@@ -3315,33 +3315,6 @@ MODULE_PARM_DESC(rawrd_force_upd,
 		 "Force the shadow update for readback params applied between frames (default Y; N empties the 3A stats)");
 
 /*
- * CAC first-frame stall experiment (board test, default 0 = vendor v3x).
- * Every CAC-on stream loses its first CAC frame (readback watchdog, ISP
- * FRAME never comes), with and without the forced update. Vendor's later
- * ISPs with the same CAC mesh fetch write CAC_CTRL bit 31 (SELF_FORCE_UPD)
- * and LUT_MODE(3) with LUT_EN on every enable and new mesh
- * (isp_params_v32.c:3846, 3866; isp_params_v39.c:3506, 3526); v3x clears
- * bit 31 instead (isp_params_v3x.c:3656). 1: add bit 31 to the CAC_CTRL
- * write of an enable or a new mesh. 2: bit 31 and LUT_MODE(3). Read at
- * every CAC block; nothing changes while CAC is off.
- */
-static unsigned int cac_exp;
-
-static int rkisp2_cac_exp_set(const char *val, const struct kernel_param *kp)
-{
-	return param_set_uint_minmax(val, kp, 0, 2);
-}
-
-static const struct kernel_param_ops rkisp2_cac_exp_ops = {
-	.set = rkisp2_cac_exp_set,
-	.get = param_get_uint,
-};
-
-module_param_cb(cac_exp, &rkisp2_cac_exp_ops, &cac_exp, 0644);
-MODULE_PARM_DESC(cac_exp,
-		 "CAC enable experiment: 0 vendor v3x (default), 1 +CAC_CTRL bit 31, 2 +bit 31 and LUT_MODE(3)");
-
-/*
  * Mesh pre-read priming (CAC and LDCH, rkisp2_params_lut_prime()).
  *
  * Both modules take their mesh from the MI LUT read DMA, which pre-reads it
@@ -3547,8 +3520,8 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	struct rkisp2_device *rkisp2 = params->rkisp2;
 	const struct v4l2_rect *sink = &rkisp2->resizer_devs[RKISP2_MAINPATH].sink_size;
 	struct rkisp2_params_mesh *mesh = &params->cac;
-	u32 cols, rows, ccols, first, start, cx, ctrl, load = 0;
-	unsigned int core, i, n, exp = READ_ONCE(cac_exp);
+	u32 cols, rows, ccols, first, start, cx, ctrl;
+	unsigned int core, i, n;
 	bool same;
 	u32 before;
 
@@ -3582,8 +3555,13 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
 			      ISP3X_BIGMODE_MANUAL | ISP3X_BIGMODE_FORCE_EN);
 
-	ctrl = ISP3X_CAC_EN | ISP3X_CAC_LUT_EN | (arg->bypass_en & 1) << 1 |
-	       (arg->center_en & 1) << 3;
+	/*
+	 * Bit 31 (self force update) is set with every enable, as vendor
+	 * v32/v39 do (isp_params_v32.c:3846); with v3x's cleared bit the first
+	 * CAC frame stalls the readback (board: cacexp-board.md).
+	 */
+	ctrl = ISP3X_CAC_EN | ISP3X_CAC_LUT_EN | RKISP2_CAC_CTRL_FORCE_UPD |
+	       (arg->bypass_en & 1) << 1 | (arg->center_en & 1) << 3;
 
 	/*
 	 * An unchanged mesh keeps its buffer, and MI_LUT_CAC_RD_* and CAC_CTRL
@@ -3603,10 +3581,6 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	}
 
 	n = same ? mesh->cur : rkisp2_params_mesh_next(params, mesh);
-	/* cac_exp: LUT load bits with an enable or a new mesh only */
-	if (!same && exp)
-		load = RKISP2_CAC_CTRL_FORCE_UPD |
-		       (exp == 2 ? ISP3X_CAC_LUT_MODE(3) : 0);
 	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
 		const struct rkisp2_dummy_buffer *buf = &mesh->buf[core][n];
 		u32 *dst = buf->vaddr;
@@ -3645,7 +3619,7 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 		}
 		if (!same || ctrl != mesh->ctrl)
 			rkisp2_write_core(rkisp2, core, ISP3X_CAC_CTRL,
-					  ctrl | load);
+					  ctrl);
 	}
 	mesh->ctrl = ctrl;
 	mesh->live = true;
