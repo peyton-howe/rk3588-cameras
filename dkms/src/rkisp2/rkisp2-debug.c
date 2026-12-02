@@ -468,10 +468,10 @@ static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
 		   RKISP2_MAX_REG_LENGTH, "ldch_mode", READ_ONCE(x->mode),
 		   READ_ONCE(x->flags), READ_ONCE(rkisp2->params.ldch_on),
 		   READ_ONCE(x->arm), READ_ONCE(x->small));
-	seq_printf(m, "%*s: forced %u latched %u map_err %u first %u\n",
+	seq_printf(m, "%*s: forced %u latched %u map_err %u first %u clr %u\n",
 		   RKISP2_MAX_REG_LENGTH, "ldch_updates", READ_ONCE(x->forced),
 		   READ_ONCE(x->latched), READ_ONCE(x->map_err),
-		   READ_ONCE(x->map_err_frame));
+		   READ_ONCE(x->map_err_frame), READ_ONCE(x->map_clr));
 	seq_printf(m, "%*s: %u complete %lu\n", RKISP2_MAX_REG_LENGTH,
 		   "frame_sequence", READ_ONCE(rkisp2->isp.frame_sequence),
 		   READ_ONCE(rkisp2->debug.complete_frames));

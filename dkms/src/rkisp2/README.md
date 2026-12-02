@@ -27,13 +27,22 @@ between two frames, with no frame in flight (see "Readback" below).
 
 Until that is resolved, `buf_prepare` rejects an enabled LDCH block with
 `-EINVAL` ("LDCH unsupported: stalls the ISP (MAP_ERR)"). A disable is
-always accepted. For board tests only, load the module with
-`ldch_experimental=1` (read-only at runtime):
+always accepted. For board tests only, set `ldch_experimental` (0644,
+root only; read at every QBUF and at stream start, so set it while no
+camera runs, and set it back to N afterwards):
 
-    echo "options rockchip_isp2 ldch_experimental=1" | sudo tee /etc/modprobe.d/rkisp2-ldch.conf
-    # if rockchip-isp2 is in the initramfs: sudo update-initramfs -u
-    sudo reboot
-    cat /sys/module/rockchip_isp2/parameters/ldch_experimental   # Y
+    echo Y | sudo tee /sys/module/rockchip_isp2/parameters/ldch_experimental
+    # ... LDCH tests ...
+    echo N | sudo tee /sys/module/rockchip_isp2/parameters/ldch_experimental
+
+or at load time (`options rockchip_isp2 ldch_experimental=1` in
+`/etc/modprobe.d/`, then reboot).
+
+The board stalls (2026-11, all at 1536x864, enabled mid-stream) did not
+depend on the CSI link: readback feeds the ISP from memory at the
+programmed size, every link and size error counter stayed 0, the stall came
+at the same frame (the second LDCH frame) in every run, and an all-zero
+mesh stalled the same way.
 
 ## LDCH experiment modes (`ldch_mode`)
 
@@ -59,8 +68,8 @@ ldch_mode N"), and warns once per stream at the first frame end that sees
 | 4 | as mode 2 (the mesh buffer and the enable buffer are both forced, LDCH off before each) | two-step enable as mode 3 |
 | 5 | as mode 2 | vendor big mode rule for the whole stream: `ISP_CTRL1` bits 28/29 cleared after every buffer when the sink is at most 2688 wide and 2688x1536 (HIST_BIG/CAC always set them; vendor only above that). Changes the HIST_BIG grid; do not combine with CAC |
 | 6 | as mode 1 | `LDCH_STS` bit 31 (`FORCE_UPD`) written with bit 0 at every enable or new mesh (ISP39 reloads LDCH that way) |
-| 7 | every params buffer | no guard, bit 0 stays set (the phase4a2 module; never run with `ONCE=1`) |
-| 8 | every buffer except one that enables, reprograms or disables LDCH | no guard, bit 0 stays set |
+| 7 | every params buffer | vendor's multi-sensor readback guard byte for byte (rkisp.c:934-938): as mode 0, but after the 50 us `LDCH_STS` is read back and written with only bits 0 and 31 cleared, so a set `MAP_ERR` (bit 29) and bit 30 are written back as read (mode 0 writes them as 0). Tests "MAP_ERR is write-1-to-clear and vendor clears it every frame" |
+| 8 | as mode 1 | at every frame end while LDCH is on, a set `MAP_ERR` is written back (write-1-to-clear attempt) before the next buffer and readback frame; counted (`ldch_updates ... clr N`) |
 | 9 | every params buffer | mode 0's guard plus mode 5's big mode rule (is big mode alone the cause?) |
 
 Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
@@ -68,7 +77,8 @@ Debugfs `regs/ldch` (read it only while a stream runs) shows `ISP_CTRL`,
 `MI_RIS`, `MI_WR_CTRL2`, `MI_RD_CTRL2`, `GAIN_CTRL`, `LDCH_STS`, the LDCH
 mesh DMA registers and CAC's for comparison, then the stream's mode, the
 number of forced and latched applications while LDCH was on or changing,
-the `MAP_ERR` count and first frame, and `LDCH_STS` sampled at the last
+the `MAP_ERR` count and first frame, the mode 8 `MAP_ERR` write-backs
+(`clr`), and `LDCH_STS` sampled at the last
 eight frame ends while LDCH was on.
 
 ## Bayer 3DNR size cap (`bay3d_max_mib`)

@@ -381,6 +381,21 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
  * (rkisp.c:937).
  */
 #define RKISP2_LDCH_F_FORCE_UPD		BIT(5)
+/*
+ * RMW: with GUARD, end the guard as vendor does, byte for byte: read
+ * LDCH_STS back after the wait and write it with only bits 0 and 31
+ * cleared (rkisp.c:934-938), so a set MAP_ERR (bit 29) and bit 30 are
+ * written back as read. Plain GUARD writes them as 0. If MAP_ERR is
+ * write-1-to-clear (unconfirmed), vendor's multi-sensor readback clears it
+ * before every frame and this driver never did.
+ */
+#define RKISP2_LDCH_F_RMW		BIT(6)
+/*
+ * CLR_ERR: at every frame end while LDCH is on, a set MAP_ERR is written
+ * back (write-1-to-clear attempt) before the next params buffer and the
+ * next readback frame; counted in ldch_exp.map_clr.
+ */
+#define RKISP2_LDCH_F_CLR_ERR		BIT(7)
 /* The highest ldch_mode */
 #define RKISP2_LDCH_MODE_MAX		9
 
@@ -3229,11 +3244,13 @@ static bool rkisp2_params_mesh_ready(const struct rkisp2_params *params,
  * only between frames, rkisp2_params_isr()), which vendor's single-sensor
  * path never does while streaming. Until that is resolved an enabled LDCH
  * block is rejected at QBUF, so userspace cannot stall the camera.
- * ldch_experimental=1 (load time only) lets it through for board tests.
- * See docs/isp30-params-handoff.md.
+ * ldch_experimental=1 lets it through for board tests. It is writable at
+ * runtime (root only) and read at each QBUF and at stream start, so a test
+ * can turn it on and back off without a reboot; set it while no camera
+ * runs. See docs/isp30-params-handoff.md.
  */
 static bool ldch_experimental;
-module_param(ldch_experimental, bool, 0444);
+module_param(ldch_experimental, bool, 0644);
 /*
  * Bayer 3DNR keeps an IIR, a current and a downscaled frame per core
  * (rkisp2_bay3d_sizes()): 5.7 MiB at 1536x864, 12.9 MiB at 2304x1296,
@@ -3248,7 +3265,7 @@ module_param(bay3d_max_mib, uint, 0444);
 MODULE_PARM_DESC(bay3d_max_mib,
 		 "Largest Bayer 3DNR allocation in MiB (default 16: up to 2304x1296; 4608x2592 needs 52)");
 MODULE_PARM_DESC(ldch_experimental,
-		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR)");
+		 "Accept LDCH blocks (default off: LDCH stalls the ISP with MAP_ERR; read at QBUF and stream start)");
 
 /* The cap, for the read-only RKISP2_CID_BAY3D_MAX_MIB control. */
 unsigned int rkisp2_params_bay3d_max_mib(void)
@@ -3315,10 +3332,11 @@ static u32 rkisp2_ldch_mode_flags(u32 mode)
 	case 6:		/* mode 1, LDCH reloads by its own force update bit */
 		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON |
 		       RKISP2_LDCH_F_FORCE_UPD;
-	case 7:		/* before 8ae1c5e: forced update, no guard */
-		return 0;
-	case 8:		/* latch only the buffers that change LDCH, no guard */
-		return RKISP2_LDCH_F_LATCH_CHANGE;
+	case 7:		/* vendor multi-sensor readback guard, byte for byte */
+		return RKISP2_LDCH_F_GUARD | RKISP2_LDCH_F_RMW;
+	case 8:		/* mode 1, MAP_ERR written back at every frame end */
+		return RKISP2_LDCH_F_LATCH_CHANGE | RKISP2_LDCH_F_LATCH_ON |
+		       RKISP2_LDCH_F_CLR_ERR;
 	case 9:		/* mode 0 without big mode at vendor's small sizes */
 		return RKISP2_LDCH_F_GUARD | RKISP2_LDCH_F_SMALL;
 	case 0:		/* the 8ae1c5e behaviour: forced update, pre-read guard */
@@ -3355,7 +3373,8 @@ static int rkisp2_params_mesh_check(const struct rkisp2_params *params,
 	if (!(hdr->flags & V4L2_ISP_PARAMS_FL_BLOCK_ENABLE))
 		return 0;
 
-	if (hdr->type == RKISP2_PARAMS_BLOCK_LDCH && !ldch_experimental) {
+	if (hdr->type == RKISP2_PARAMS_BLOCK_LDCH &&
+	    !READ_ONCE(ldch_experimental)) {
 		dev_warn_ratelimited(params->rkisp2->dev,
 				     "LDCH unsupported: stalls the ISP (MAP_ERR), see docs; block rejected\n");
 		return -EINVAL;
@@ -3837,6 +3856,9 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 
 	if (guard) {
 		udelay(RKISP2_LDCH_PREREAD_US);
+		if (x->flags & RKISP2_LDCH_F_RMW)
+			sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
+			      ~(ISP3X_LDCH_EN | ISP3X_LDCH_FORCE_UPD);
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts);
 	}
 }
@@ -3986,6 +4008,11 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 
 	if (!(sts & ISP3X_LDCH_MAP_ERR))
 		return;
+	if (x->flags & RKISP2_LDCH_F_CLR_ERR) {
+		rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
+			     sts & ~ISP3X_LDCH_FORCE_UPD);
+		x->map_clr++;
+	}
 	if (!x->map_err++) {
 		x->map_err_frame = frame;
 		dev_warn(params->rkisp2->dev,
@@ -4027,7 +4054,7 @@ void rkisp2_params_isr(struct rkisp2_params *params, bool idle)
 	 * policies are defined against the forced update.
 	 */
 	params->rdbk_latch = idle && !READ_ONCE(rawrd_force_upd) &&
-			     !ldch_experimental;
+			     !READ_ONCE(ldch_experimental);
 	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_NONE);
 	params->rdbk_latch = false;
 }
@@ -4041,9 +4068,10 @@ static void rkisp2_params_ldch_start(struct rkisp2_params *params,
 				     const struct v4l2_mbus_framefmt *sink)
 {
 	struct rkisp2_ldch_exp *x = &params->ldch_exp;
+	bool lx = READ_ONCE(ldch_experimental);
 	u32 mode = 0;
 
-	if (ldch_experimental && !rkisp2_is_unite(params->rkisp2))
+	if (lx && !rkisp2_is_unite(params->rkisp2))
 		mode = min_t(u32, READ_ONCE(ldch_mode), RKISP2_LDCH_MODE_MAX);
 
 	memset(x, 0, sizeof(*x));
@@ -4052,7 +4080,7 @@ static void rkisp2_params_ldch_start(struct rkisp2_params *params,
 	x->small = (x->flags & RKISP2_LDCH_F_SMALL) &&
 		   sink->width <= RKISP2_BIGMODE_WIDTH &&
 		   sink->width * sink->height <= RKISP2_BIGMODE_SIZE;
-	if (ldch_experimental)
+	if (lx)
 		dev_info(params->rkisp2->dev,
 			 "LDCH experimental: ldch_mode %u (flags 0x%x) for %ux%u\n",
 			 mode, x->flags, sink->width, sink->height);

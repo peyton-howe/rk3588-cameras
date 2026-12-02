@@ -506,6 +506,7 @@ struct rkisp2_bay3d {
  * @latched:	params applications left to the frame-boundary latch
  * @map_err:	frame-end interrupts that saw LDCH_STS MAP_ERR (bit 29)
  * @map_err_frame: frame sequence of the first of them
+ * @map_clr:	MAP_ERR write-backs at frame end (ldch_mode flag CLR_ERR)
  * @trace_n:	LDCH_STS samples taken (the last RKISP2_LDCH_TRACE_LEN kept)
  * @trace:	frame sequence and LDCH_STS read at a frame end interrupt
  *		while LDCH was on or armed
@@ -520,6 +521,7 @@ struct rkisp2_ldch_exp {
 	u32 latched;
 	u32 map_err;
 	u32 map_err_frame;
+	u32 map_clr;
 	u32 trace_n;
 	struct {
 		u32 frame;
