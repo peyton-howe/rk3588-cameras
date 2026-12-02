@@ -498,6 +498,40 @@ struct rkisp2_bay3d {
 #define RKISP2_LDCH_TRACE_LEN		8
 
 /*
+ * struct rkisp2_cac_trace - CAC stall trace (debugfs regs/ldch "cac_trace").
+ * Recorded only while a CAC block has the module on in this stream
+ * (rkisp2_params_mesh.live), so a stream without CAC reads and writes no
+ * extra register. Reset at stream start. The first RKISP2_CAC_TRACE_LEN - 1
+ * events of the stream are kept (the readback stall comes on frame 1 or 2);
+ * the last slot holds the latest readback watchdog.
+ *
+ * @n:		events recorded in this stream (watchdogs included)
+ * @cfg_upd:	forced shadow updates (ISP_CFG_UPD) in this stream, all modules
+ * @ev:		@frame frame_sequence; @what RKISP2_CAC_EV_* kind in bits 7:0,
+ *		RKISP2_CAC_EV_* flags above; @a, @b, @c, @d per kind:
+ *		BLOCK: CAC_CTRL before, after, ISP_CTRL1, MI_LUT_CAC_RD_BASE;
+ *		FRAME_END: CAC_CTRL before the params, after, ISP_CTRL1, FLAGS_SHD;
+ *		WATCHDOG: CAC_CTRL, ISP_RIS, MI_RIS, MI_STATUS
+ */
+#define RKISP2_CAC_TRACE_LEN		16
+#define RKISP2_CAC_EV_BLOCK		1
+#define RKISP2_CAC_EV_FRAME_END		2
+#define RKISP2_CAC_EV_WATCHDOG		3
+#define RKISP2_CAC_EV_APPLIED		BIT(8)	/* a params buffer was applied */
+#define RKISP2_CAC_EV_FORCED		BIT(9)	/* with a forced ISP_CFG_UPD */
+#define RKISP2_CAC_EV_SAME		BIT(10)	/* BLOCK: mesh unchanged, reused */
+#define RKISP2_CAC_EV_IDLE		BIT(11)	/* FRAME_END: readback idle point */
+struct rkisp2_cac_trace {
+	u32 n;
+	u32 cfg_upd;
+	struct {
+		u32 frame;
+		u32 what;
+		u32 a, b, c, d;
+	} ev[RKISP2_CAC_TRACE_LEN];
+};
+
+/*
  * struct rkisp2_ldch_exp - LDCH experiment state (module parameter ldch_mode,
  * see rkisp2-params.c and README.md). Set at stream start; only used with
  * ldch_experimental=1 on a single ISP. Shown in debugfs regs/ldch.
@@ -565,6 +599,7 @@ struct rkisp2_ldch_exp {
  *				next frame start (rkisp2_params_isr())
  * @rdbk_latched:		applications left to the frame-start latch
  * @cac:			CAC mesh buffers
+ * @cac_trace:			CAC stall trace (struct rkisp2_cac_trace)
  * @ldch:			LDCH mesh buffers
  * @ldch_exp:			LDCH experiment mode state (ldch_mode)
  * @bay3d:			Bayer 3DNR buffers and their state
@@ -618,6 +653,7 @@ struct rkisp2_params {
 	bool rdbk_latch;
 	unsigned long rdbk_latched;
 	struct rkisp2_params_mesh cac;
+	struct rkisp2_cac_trace cac_trace;
 	struct rkisp2_params_mesh ldch;
 	struct rkisp2_bay3d bay3d;
 };
@@ -984,6 +1020,7 @@ void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
+void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
 
 /* TEMPORARY: hard IRQ time counters (isr_time module param). */

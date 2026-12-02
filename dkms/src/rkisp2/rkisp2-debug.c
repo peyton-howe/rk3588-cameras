@@ -457,6 +457,7 @@ static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
 	};
 	struct rkisp2_device *rkisp2 = m->private;
 	const struct rkisp2_ldch_exp *x = &rkisp2->params.ldch_exp;
+	const struct rkisp2_cac_trace *ct = &rkisp2->params.cac_trace;
 	u32 i, n, first;
 	int ret;
 
@@ -483,6 +484,20 @@ static int rkisp2_debug_dump_ldch_show(struct seq_file *m, void *p)
 			   RKISP2_MAX_REG_LENGTH, "ldch_trace",
 			   x->trace[i % RKISP2_LDCH_TRACE_LEN].frame,
 			   x->trace[i % RKISP2_LDCH_TRACE_LEN].sts);
+
+	/* CAC stall trace (struct rkisp2_cac_trace), this or the last stream */
+	seq_printf(m, "%*s: events %u cfg_upd %u live %d\n",
+		   RKISP2_MAX_REG_LENGTH, "cac_trace",
+		   READ_ONCE(ct->n), READ_ONCE(ct->cfg_upd),
+		   READ_ONCE(rkisp2->params.cac.live));
+	for (i = 0; i < RKISP2_CAC_TRACE_LEN; i++) {
+		if (!ct->ev[i].what)
+			continue;
+		seq_printf(m, "%*s: %2u frame %u what 0x%03x %08x %08x %08x %08x\n",
+			   RKISP2_MAX_REG_LENGTH, "cac_ev", i, ct->ev[i].frame,
+			   ct->ev[i].what, ct->ev[i].a, ct->ev[i].b,
+			   ct->ev[i].c, ct->ev[i].d);
+	}
 
 	return 0;
 }

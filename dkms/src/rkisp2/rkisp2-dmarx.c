@@ -527,7 +527,8 @@ static bool rkisp2_rdbk_capturing(struct rkisp2_device *rkisp2)
  *   every raw buffer is returned at once, until the stream restarts or the
  *   ISP ends a frame again.
  *
- * Nothing here touches the ISP's interrupts or shadow update.
+ * Nothing here touches the ISP's interrupts or shadow update (with CAC on,
+ * a few registers are read for the CAC stall trace).
  */
 static void rkisp2_rdbk_watchdog(struct work_struct *work)
 {
@@ -568,6 +569,8 @@ static void rkisp2_rdbk_watchdog(struct work_struct *work)
 		goto out;
 	}
 
+	/* CAC on: CAC_CTRL and the frame state for regs/ldch cac_trace */
+	rkisp2_params_cac_trace_wd(&rkisp2->params);
 	rkisp2_rdbk_retire(rkisp2, VB2_BUF_STATE_ERROR);
 	if (dmarx->wd_retried) {
 		dmarx->stalled = true;

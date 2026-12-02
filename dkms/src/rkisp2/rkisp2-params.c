@@ -335,8 +335,6 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 #define RKISP2_LDCH_STS_STATUS		(ISP3X_LDCH_MAP_ERR | ISP3X_LDCH_FORCE_UPD)
 /* Time LDCH gets to pre-read its mesh after a forced update (vendor: 50 us) */
 #define RKISP2_LDCH_PREREAD_US		50
-/* The longest wait for a CAC or LDCH mesh pre-read (rkisp2_params_cfg_upd()) */
-#define RKISP2_LUT_SETTLE_MAX_US	250
 
 /*
  * LDCH experiment flags (module parameter ldch_mode, rkisp2_ldch_mode_flags()).
@@ -395,8 +393,7 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 /*
  * CLR_ERR: at every frame end while LDCH is on, a set MAP_ERR is written
  * back (write-1-to-clear attempt) before the next params buffer and the
- * next readback frame; counted in ldch_exp.map_clr. Now done in every mode
- * (rkisp2_params_ldch_isr()); the flag only names mode 8.
+ * next readback frame; counted in ldch_exp.map_clr.
  */
 #define RKISP2_LDCH_F_CLR_ERR		BIT(7)
 /* The highest ldch_mode */
@@ -3431,6 +3428,33 @@ static unsigned int rkisp2_params_mesh_next(struct rkisp2_params *params,
  * only a new mesh, or the enable, programs the other buffer.
  */
 
+/*
+ * CAC stall trace (struct rkisp2_cac_trace): record one event. Only called
+ * while CAC is on in this stream; the readback watchdog takes the last slot.
+ */
+static void rkisp2_cac_trace(struct rkisp2_params *params, u32 what, u32 a,
+			     u32 b, u32 c, u32 d)
+{
+	struct rkisp2_cac_trace *t = &params->cac_trace;
+	unsigned int i;
+
+	if ((what & 0xff) == RKISP2_CAC_EV_WATCHDOG)
+		i = RKISP2_CAC_TRACE_LEN - 1;
+	else if (t->n < RKISP2_CAC_TRACE_LEN - 1)
+		i = t->n;
+	else
+		i = RKISP2_CAC_TRACE_LEN;
+	t->n++;
+	if (i == RKISP2_CAC_TRACE_LEN)
+		return;
+	t->ev[i].frame = params->rkisp2->isp.frame_sequence;
+	t->ev[i].what = what;
+	t->ev[i].a = a;
+	t->ev[i].b = b;
+	t->ev[i].c = c;
+	t->ev[i].d = d;
+}
+
 /* This core's CAC mesh columns, and the first of them, of @cols in all. */
 static void rkisp2_cac_core_cols(struct rkisp2_device *rkisp2, u32 cols,
 				 u32 width, unsigned int core, u32 *ccols,
@@ -3465,6 +3489,7 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	u32 cols, rows, ccols, first, start, cx, ctrl;
 	unsigned int core, i, n;
 	bool same;
+	u32 before;
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		ctrl = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
@@ -3503,6 +3528,7 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	 * An unchanged mesh keeps its buffer, and MI_LUT_CAC_RD_* and CAC_CTRL
 	 * are not written again (mesh reuse, above).
 	 */
+	before = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
 	same = mesh->live;
 	for (core = 0; same && core < rkisp2_num_cores(rkisp2); core++) {
 		const u32 *cur = mesh->buf[core][mesh->cur].vaddr;
@@ -3557,6 +3583,11 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	}
 	mesh->ctrl = ctrl;
 	mesh->live = true;
+	rkisp2_cac_trace(params, RKISP2_CAC_EV_BLOCK |
+			 (same ? RKISP2_CAC_EV_SAME : 0), before,
+			 rkisp2_read(rkisp2, ISP3X_CAC_CTRL),
+			 rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
+			 rkisp2_read(rkisp2, ISP3X_MI_LUT_CAC_RD_BASE));
 }
 
 /* LDCH_STS bit 31 to write with an enable or a new mesh (ldch_mode) */
@@ -3894,53 +3925,17 @@ static void rkisp2_params_hdrmge(struct rkisp2_params *params,
  * buffer then leaves LDCH off for that frame rather than letting it read
  * twice. On the board, a second LDCH update without this stopped the ISP
  * one frame after LDCH was enabled (phase4a2 ldch-on).
- *
- * CAC fetches its mesh the same way, through the same MI LUT read DMA, and
- * stays on across frame ends. While CAC or LDCH is on, the update therefore
- * waits for the frame-end pre-read before ISP_CFG_UPD and for the forced
- * one after it (rkisp2_params_lut_settle_us()), so no pre-read is restarted
- * in flight and the next readback frame starts on a fetched mesh. Without
- * it CAC stalled the readback path now and then (rawrd_watchdog with
- * rawrd_frameloss, validate12 Dec 1).
  */
-/*
- * Time a mesh pre-read needs while CAC or LDCH is on, 0 with both off: the
- * mesh bytes at 256 bytes per us (well below what the MI read DMA does),
- * at least vendor's 50 us (rkisp.c:933). 56 us for the 2304x1296 CAC mesh,
- * 216 us at 4608x2592, 50 us for any LDCH mesh up to 4K.
- */
-static unsigned int rkisp2_params_lut_settle_us(struct rkisp2_params *params)
-{
-	struct rkisp2_device *rkisp2 = params->rkisp2;
-	u32 bytes = 0;
-
-	if (rkisp2_read(rkisp2, ISP3X_CAC_CTRL) & ISP3X_CAC_EN)
-		bytes = rkisp2_read(rkisp2, ISP3X_MI_LUT_CAC_RD_H_WSIZE) *
-			rkisp2_read(rkisp2, ISP3X_MI_LUT_CAC_RD_V_SIZE) * 4;
-	if (params->ldch_on)
-		bytes = max(bytes,
-			    rkisp2_read(rkisp2, ISP3X_MI_LUT_LDCH_RD_H_WSIZE) *
-			    rkisp2_read(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE) * 4);
-	if (!bytes)
-		return 0;
-	return clamp_t(u32, DIV_ROUND_UP(bytes, 256), RKISP2_LDCH_PREREAD_US,
-		       RKISP2_LUT_SETTLE_MAX_US);
-}
-
 static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 {
 	struct rkisp2_device *rkisp2 = params->rkisp2;
 	struct rkisp2_ldch_exp *x = &params->ldch_exp;
 	bool guard = params->ldch_on && (x->flags & RKISP2_LDCH_F_GUARD);
-	unsigned int settle = rkisp2_params_lut_settle_us(params);
 	u32 sts = 0;
 
 	if (params->ldch_on || x->seq == params->apply_seq)
 		x->forced++;
-
-	/* Let the frame-end pre-read finish before the forced one starts. */
-	if (settle)
-		udelay(settle);
+	params->cac_trace.cfg_upd++;
 
 	if (guard) {
 		sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
@@ -3951,17 +3946,8 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 	rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
 			      RKISP2_CIF_ISP_CTRL_ISP_CFG_UPD);
 
-	/*
-	 * And the forced pre-read before the caller starts the next readback
-	 * frame: the RAW read DMA and the frame must not start on a mesh
-	 * still being fetched.
-	 */
-	if (settle)
-		udelay(settle);
-
 	if (guard) {
-		if (!settle)
-			udelay(RKISP2_LDCH_PREREAD_US);
+		udelay(RKISP2_LDCH_PREREAD_US);
 		if (x->flags & RKISP2_LDCH_F_RMW)
 			sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
 			      ~(ISP3X_LDCH_EN | ISP3X_LDCH_FORCE_UPD);
@@ -4114,15 +4100,11 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 
 	if (!(sts & ISP3X_LDCH_MAP_ERR))
 		return;
-	/*
-	 * Write a set MAP_ERR back (write-1-to-clear), in every ldch_mode:
-	 * vendor writes LDCH_STS back as read, MAP_ERR included, at every
-	 * forced update while LDCH is on (rkisp.c:934-938) and at each
-	 * enable/disable (isp_ldch_enable(), a hardware read-modify-write).
-	 */
-	rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
-		     sts & ~ISP3X_LDCH_FORCE_UPD);
-	x->map_clr++;
+	if (x->flags & RKISP2_LDCH_F_CLR_ERR) {
+		rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
+			     sts & ~ISP3X_LDCH_FORCE_UPD);
+		x->map_clr++;
+	}
 	if (!x->map_err++) {
 		x->map_err_frame = frame;
 		dev_warn(params->rkisp2->dev,
@@ -4138,10 +4120,15 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
  */
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle)
 {
+	struct rkisp2_device *rkisp2 = params->rkisp2;
 	struct rkisp2_params_buffer *buf;
-	u32 fst;
+	bool cac = params->cac.live;
+	u32 fst, upd = params->cac_trace.cfg_upd, cac_ctrl = 0, what;
 
 	rkisp2_params_ldch_isr(params);
+	/* CAC stall trace: only while CAC is on (no extra MMIO otherwise) */
+	if (cac)
+		cac_ctrl = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
 
 	fst = rkisp2_read(params->rkisp2, ISP3X_ISP_CTRL1) &
 	      RKISP2_PARAMS_FST_FRAME_BITS;
@@ -4155,18 +4142,47 @@ void rkisp2_params_isr(struct rkisp2_params *params, bool idle)
 		list_del(&buf->queue);
 	spin_unlock(&params->buf_lock);
 
-	if (!buf)
-		return;
+	if (buf) {
+		/*
+		 * Readback idle point: force the update unless
+		 * rawrd_force_upd=N (an experiment). The LDCH experiment always
+		 * keeps it: the ldch_mode policies are defined against the
+		 * forced update.
+		 */
+		params->rdbk_latch = idle && !READ_ONCE(rawrd_force_upd) &&
+				     !READ_ONCE(ldch_experimental);
+		rkisp2_params_configure(params, buf,
+					RKISP2_PARAMS_CONFIG_PRIO_NONE);
+		params->rdbk_latch = false;
+	}
 
-	/*
-	 * Readback idle point: force the update unless rawrd_force_upd=N (an
-	 * experiment). The LDCH experiment always keeps it: the ldch_mode
-	 * policies are defined against the forced update.
-	 */
-	params->rdbk_latch = idle && !READ_ONCE(rawrd_force_upd) &&
-			     !READ_ONCE(ldch_experimental);
-	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_NONE);
-	params->rdbk_latch = false;
+	if (!cac || !params->cac.live)
+		return;
+	what = RKISP2_CAC_EV_FRAME_END | (idle ? RKISP2_CAC_EV_IDLE : 0) |
+	       (buf ? RKISP2_CAC_EV_APPLIED : 0) |
+	       (params->cac_trace.cfg_upd != upd ? RKISP2_CAC_EV_FORCED : 0);
+	rkisp2_cac_trace(params, what, cac_ctrl,
+			 rkisp2_read(rkisp2, ISP3X_CAC_CTRL),
+			 rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
+			 rkisp2_read(rkisp2, RKISP2_CIF_ISP_FLAGS_SHD));
+}
+
+/*
+ * Readback watchdog fired on a frame that did not end (dmarx->lock held,
+ * stream still running): snapshot CAC and the frame state into the CAC
+ * stall trace. Nothing while CAC is off.
+ */
+void rkisp2_params_cac_trace_wd(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+
+	if (!params->cac.live)
+		return;
+	rkisp2_cac_trace(params, RKISP2_CAC_EV_WATCHDOG,
+			 rkisp2_read(rkisp2, ISP3X_CAC_CTRL),
+			 rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS),
+			 rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
+			 rkisp2_read(rkisp2, RKISP2_CIF_MI_STATUS));
 }
 
 /*
@@ -4228,6 +4244,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	/* Both meshes are programmed again by their first block. */
 	params->ldch.live = false;
 	params->cac.live = false;
+	memset(&params->cac_trace, 0, sizeof(params->cac_trace));
 	/*
 	 * HDR merge starts off in every stream, as vendor's CSI setup writes
 	 * the merge control for the input mode it finds (0 for one exposure).
