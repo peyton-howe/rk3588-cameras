@@ -427,12 +427,18 @@ struct rkisp2_params_lut3d_buf {
  * @size:	bytes in each buffer
  * @cur:	the buffer the hardware was last pointed at
  * @seq:	rkisp2_params.apply_seq of that programming
+ * @live:	the module is on with buf[*][cur] programmed in this stream; an
+ *		unchanged mesh then leaves MI_LUT_*_RD_* alone (the LUT engine
+ *		may be pre-reading from them at the frame end)
+ * @ctrl:	CAC: the CAC_CTRL control bits written with that programming
  */
 struct rkisp2_params_mesh {
 	struct rkisp2_dummy_buffer buf[2][2];
 	u32 size;
 	unsigned int cur;
 	u32 seq;
+	bool live;
+	u32 ctrl;
 };
 
 /*

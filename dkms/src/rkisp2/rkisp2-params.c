@@ -335,6 +335,8 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 #define RKISP2_LDCH_STS_STATUS		(ISP3X_LDCH_MAP_ERR | ISP3X_LDCH_FORCE_UPD)
 /* Time LDCH gets to pre-read its mesh after a forced update (vendor: 50 us) */
 #define RKISP2_LDCH_PREREAD_US		50
+/* The longest wait for a CAC or LDCH mesh pre-read (rkisp2_params_cfg_upd()) */
+#define RKISP2_LUT_SETTLE_MAX_US	250
 
 /*
  * LDCH experiment flags (module parameter ldch_mode, rkisp2_ldch_mode_flags()).
@@ -393,7 +395,8 @@ static_assert(RKISP2_IE_EFFECT_SET_CBCR == V4L2_COLORFX_SET_CBCR);
 /*
  * CLR_ERR: at every frame end while LDCH is on, a set MAP_ERR is written
  * back (write-1-to-clear attempt) before the next params buffer and the
- * next readback frame; counted in ldch_exp.map_clr.
+ * next readback frame; counted in ldch_exp.map_clr. Now done in every mode
+ * (rkisp2_params_ldch_isr()); the flag only names mode 8.
  */
 #define RKISP2_LDCH_F_CLR_ERR		BIT(7)
 /* The highest ldch_mode */
@@ -3413,13 +3416,44 @@ static unsigned int rkisp2_params_mesh_next(struct rkisp2_params *params,
 }
 
 /*
+ * Mesh reuse (CAC and LDCH). Both modules fetch their mesh through the MI
+ * LUT read DMA, which pre-reads it when the module is on and the ISP gets
+ * a forced update, and again at frame end (vendor rkisp.c:929-931). The
+ * params of a readback frame are applied right at that frame end, so
+ * rewriting MI_LUT_*_RD_BASE and the sizes there, and moving to the other
+ * buffer for every params buffer, changes them under a pre-read in flight.
+ * On the board that stalled LDCH (MAP_ERR, the frame after the first
+ * base change never ends) and, now and then, CAC (rawrd_watchdog with
+ * rawrd_frameloss). Vendor writes them only when rkaiq hands over a new
+ * mesh buffer (isp_params_v3x.c:2994-3006, 3629-3640), which it does only
+ * when the mesh changes. Here the same: a block whose mesh equals the one
+ * the hardware is on keeps its buffer and leaves the LUT registers alone;
+ * only a new mesh, or the enable, programs the other buffer.
+ */
+
+/* This core's CAC mesh columns, and the first of them, of @cols in all. */
+static void rkisp2_cac_core_cols(struct rkisp2_device *rkisp2, u32 cols,
+				 u32 width, unsigned int core, u32 *ccols,
+				 u32 *first)
+{
+	*ccols = cols;
+	*first = 0;
+	if (rkisp2_is_unite(rkisp2)) {
+		*ccols = min(cols, rkisp2_cac_cells(rkisp2_core_width(rkisp2, core,
+								       width)));
+		*first = core ? cols - *ccols : 0;
+	}
+}
+
+/*
  * CAC. Vendor isp_cac_config() keeps the CAC_CTRL enable bit, adds the bypass
  * and center bits, writes PSF_PARA (shift, cfg_num), the center and the 22
  * strengths, points MI_LUT_CAC_RD_* at the mesh buffer and adds the LUT
  * enable while on; isp_cac_enable() then clears the enable, LUT enable and
  * force update bits and sets the enable and LUT enable. One CTRL write with
  * that end state here. Per core in dual-ISP mode: the mesh columns, cfg_num,
- * the sizes, the center x and the base (rkisp2_write_core()).
+ * the sizes, the center x and the base (rkisp2_write_core()). An unchanged
+ * mesh leaves the LUT registers and CAC_CTRL as they are (mesh reuse above).
  */
 static void rkisp2_params_cac(struct rkisp2_params *params,
 			      union rkisp2_params_block block)
@@ -3430,6 +3464,7 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	struct rkisp2_params_mesh *mesh = &params->cac;
 	u32 cols, rows, ccols, first, start, cx, ctrl;
 	unsigned int core, i, n;
+	bool same;
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
 		ctrl = rkisp2_read(rkisp2, ISP3X_CAC_CTRL);
@@ -3437,6 +3472,7 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 			rkisp2_write(rkisp2, ISP3X_CAC_CTRL,
 				     ctrl & ~(ISP3X_CAC_EN | ISP3X_CAC_LUT_EN |
 					      RKISP2_CAC_CTRL_FORCE_UPD));
+		mesh->live = false;
 		return;
 	}
 
@@ -3460,29 +3496,38 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 	rkisp2_param_set_bits(params, ISP3X_ISP_CTRL1,
 			      ISP3X_BIGMODE_MANUAL | ISP3X_BIGMODE_FORCE_EN);
 
-	n = rkisp2_params_mesh_next(params, mesh);
+	ctrl = ISP3X_CAC_EN | ISP3X_CAC_LUT_EN | (arg->bypass_en & 1) << 1 |
+	       (arg->center_en & 1) << 3;
+
+	/*
+	 * An unchanged mesh keeps its buffer, and MI_LUT_CAC_RD_* and CAC_CTRL
+	 * are not written again (mesh reuse, above).
+	 */
+	same = mesh->live;
+	for (core = 0; same && core < rkisp2_num_cores(rkisp2); core++) {
+		const u32 *cur = mesh->buf[core][mesh->cur].vaddr;
+
+		rkisp2_cac_core_cols(rkisp2, cols, sink->width, core, &ccols,
+				     &first);
+		for (i = 0; same && i < rows * 2; i++)
+			same = !memcmp(cur + i * ccols * 9,
+				       &arg->mesh[(i * cols + first) * 9],
+				       ccols * 9 * sizeof(u32));
+	}
+
+	n = same ? mesh->cur : rkisp2_params_mesh_next(params, mesh);
 	for (core = 0; core < rkisp2_num_cores(rkisp2); core++) {
 		const struct rkisp2_dummy_buffer *buf = &mesh->buf[core][n];
 		u32 *dst = buf->vaddr;
 
-		ccols = cols;
-		first = 0;
+		rkisp2_cac_core_cols(rkisp2, cols, sink->width, core, &ccols,
+				     &first);
 		cx = arg->center_x;
-		if (rkisp2_is_unite(rkisp2)) {
-			ccols = min(cols, rkisp2_cac_cells(rkisp2_core_width(rkisp2, core,
-									     sink->width)));
-			first = core ? cols - ccols : 0;
-			if (core) {
-				start = (rkisp2_unite_split(sink->width) -
-					 RKISP2_UNITE_EXTEND_PIXEL) / 4;
-				cx = cx > start ? cx - start : 0;
-			}
+		if (rkisp2_is_unite(rkisp2) && core) {
+			start = (rkisp2_unite_split(sink->width) -
+				 RKISP2_UNITE_EXTEND_PIXEL) / 4;
+			cx = cx > start ? cx - start : 0;
 		}
-
-		/* Two planes (R, B) of rows lines; this core's columns of each. */
-		for (i = 0; i < rows * 2; i++)
-			memcpy(dst + i * ccols * 9, &arg->mesh[(i * cols + first) * 9],
-			       ccols * 9 * sizeof(u32));
 
 		rkisp2_write_core(rkisp2, core, ISP3X_CAC_PSF_PARA,
 				  (arg->psf_sft_bit & 0xff) |
@@ -3493,17 +3538,25 @@ static void rkisp2_params_cac(struct rkisp2_params *params,
 			rkisp2_write_core(rkisp2, core, ISP3X_CAC_STRENGTH0 + 4 * i,
 					  RKISP2_CIF_ISP_PACK_2SHORT(arg->strength[2 * i],
 								     arg->strength[2 * i + 1]));
-		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_BASE,
-				  buf->dma_addr);
-		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_H_WSIZE,
-				  ccols * 9);
-		rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_V_SIZE,
-				  rows * 2);
-		rkisp2_write_core(rkisp2, core, ISP3X_CAC_CTRL,
-				  ISP3X_CAC_EN | ISP3X_CAC_LUT_EN |
-				  (arg->bypass_en & 1) << 1 |
-				  (arg->center_en & 1) << 3);
+
+		if (!same) {
+			/* Two planes (R, B) of rows lines; this core's columns of each. */
+			for (i = 0; i < rows * 2; i++)
+				memcpy(dst + i * ccols * 9,
+				       &arg->mesh[(i * cols + first) * 9],
+				       ccols * 9 * sizeof(u32));
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_BASE,
+					  buf->dma_addr);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_H_WSIZE,
+					  ccols * 9);
+			rkisp2_write_core(rkisp2, core, ISP3X_MI_LUT_CAC_RD_V_SIZE,
+					  rows * 2);
+		}
+		if (!same || ctrl != mesh->ctrl)
+			rkisp2_write_core(rkisp2, core, ISP3X_CAC_CTRL, ctrl);
 	}
+	mesh->ctrl = ctrl;
+	mesh->live = true;
 }
 
 /* LDCH_STS bit 31 to write with an enable or a new mesh (ldch_mode) */
@@ -3540,6 +3593,7 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 			params->ldch_exp.seq = params->apply_seq;
 		params->ldch_on = false;
 		params->ldch_exp.arm = false;
+		mesh->live = false;
 		return;
 	}
 
@@ -3562,15 +3616,21 @@ static void rkisp2_params_ldch(struct rkisp2_params *params,
 		return;
 	}
 
-	buf = &mesh->buf[0][rkisp2_params_mesh_next(params, mesh)];
-	memcpy(buf->vaddr, arg->mesh, arg->mesh_len * sizeof(u32));
+	/* An unchanged mesh leaves the LUT registers alone (mesh reuse). */
+	if (!mesh->live || !params->ldch_on ||
+	    memcmp(mesh->buf[0][mesh->cur].vaddr, arg->mesh,
+		   arg->mesh_len * sizeof(u32))) {
+		buf = &mesh->buf[0][rkisp2_params_mesh_next(params, mesh)];
+		memcpy(buf->vaddr, arg->mesh, arg->mesh_len * sizeof(u32));
 
-	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_BASE, buf->dma_addr);
-	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_H_WSIZE,
-		     rkisp2_ldch_hsize(sink->width));
-	rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE,
-		     rkisp2_ldch_vsize(sink->height));
-	params->ldch_exp.seq = params->apply_seq;
+		rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_BASE, buf->dma_addr);
+		rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_H_WSIZE,
+			     rkisp2_ldch_hsize(sink->width));
+		rkisp2_write(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE,
+			     rkisp2_ldch_vsize(sink->height));
+		params->ldch_exp.seq = params->apply_seq;
+		mesh->live = true;
+	}
 
 	if ((params->ldch_exp.flags & RKISP2_LDCH_F_TWO_STEP) &&
 	    !params->ldch_on) {
@@ -3834,16 +3894,53 @@ static void rkisp2_params_hdrmge(struct rkisp2_params *params,
  * buffer then leaves LDCH off for that frame rather than letting it read
  * twice. On the board, a second LDCH update without this stopped the ISP
  * one frame after LDCH was enabled (phase4a2 ldch-on).
+ *
+ * CAC fetches its mesh the same way, through the same MI LUT read DMA, and
+ * stays on across frame ends. While CAC or LDCH is on, the update therefore
+ * waits for the frame-end pre-read before ISP_CFG_UPD and for the forced
+ * one after it (rkisp2_params_lut_settle_us()), so no pre-read is restarted
+ * in flight and the next readback frame starts on a fetched mesh. Without
+ * it CAC stalled the readback path now and then (rawrd_watchdog with
+ * rawrd_frameloss, validate12 Dec 1).
  */
+/*
+ * Time a mesh pre-read needs while CAC or LDCH is on, 0 with both off: the
+ * mesh bytes at 256 bytes per us (well below what the MI read DMA does),
+ * at least vendor's 50 us (rkisp.c:933). 56 us for the 2304x1296 CAC mesh,
+ * 216 us at 4608x2592, 50 us for any LDCH mesh up to 4K.
+ */
+static unsigned int rkisp2_params_lut_settle_us(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 bytes = 0;
+
+	if (rkisp2_read(rkisp2, ISP3X_CAC_CTRL) & ISP3X_CAC_EN)
+		bytes = rkisp2_read(rkisp2, ISP3X_MI_LUT_CAC_RD_H_WSIZE) *
+			rkisp2_read(rkisp2, ISP3X_MI_LUT_CAC_RD_V_SIZE) * 4;
+	if (params->ldch_on)
+		bytes = max(bytes,
+			    rkisp2_read(rkisp2, ISP3X_MI_LUT_LDCH_RD_H_WSIZE) *
+			    rkisp2_read(rkisp2, ISP3X_MI_LUT_LDCH_RD_V_SIZE) * 4);
+	if (!bytes)
+		return 0;
+	return clamp_t(u32, DIV_ROUND_UP(bytes, 256), RKISP2_LDCH_PREREAD_US,
+		       RKISP2_LUT_SETTLE_MAX_US);
+}
+
 static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 {
 	struct rkisp2_device *rkisp2 = params->rkisp2;
 	struct rkisp2_ldch_exp *x = &params->ldch_exp;
 	bool guard = params->ldch_on && (x->flags & RKISP2_LDCH_F_GUARD);
+	unsigned int settle = rkisp2_params_lut_settle_us(params);
 	u32 sts = 0;
 
 	if (params->ldch_on || x->seq == params->apply_seq)
 		x->forced++;
+
+	/* Let the frame-end pre-read finish before the forced one starts. */
+	if (settle)
+		udelay(settle);
 
 	if (guard) {
 		sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
@@ -3854,8 +3951,17 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 	rkisp2_param_set_bits(params, RKISP2_CIF_ISP_CTRL,
 			      RKISP2_CIF_ISP_CTRL_ISP_CFG_UPD);
 
+	/*
+	 * And the forced pre-read before the caller starts the next readback
+	 * frame: the RAW read DMA and the frame must not start on a mesh
+	 * still being fetched.
+	 */
+	if (settle)
+		udelay(settle);
+
 	if (guard) {
-		udelay(RKISP2_LDCH_PREREAD_US);
+		if (!settle)
+			udelay(RKISP2_LDCH_PREREAD_US);
 		if (x->flags & RKISP2_LDCH_F_RMW)
 			sts = rkisp2_read(rkisp2, ISP3X_LDCH_STS) &
 			      ~(ISP3X_LDCH_EN | ISP3X_LDCH_FORCE_UPD);
@@ -4008,11 +4114,15 @@ static void rkisp2_params_ldch_isr(struct rkisp2_params *params)
 
 	if (!(sts & ISP3X_LDCH_MAP_ERR))
 		return;
-	if (x->flags & RKISP2_LDCH_F_CLR_ERR) {
-		rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
-			     sts & ~ISP3X_LDCH_FORCE_UPD);
-		x->map_clr++;
-	}
+	/*
+	 * Write a set MAP_ERR back (write-1-to-clear), in every ldch_mode:
+	 * vendor writes LDCH_STS back as read, MAP_ERR included, at every
+	 * forced update while LDCH is on (rkisp.c:934-938) and at each
+	 * enable/disable (isp_ldch_enable(), a hardware read-modify-write).
+	 */
+	rkisp2_write(params->rkisp2, ISP3X_LDCH_STS,
+		     sts & ~ISP3X_LDCH_FORCE_UPD);
+	x->map_clr++;
 	if (!x->map_err++) {
 		x->map_err_frame = frame;
 		dev_warn(params->rkisp2->dev,
@@ -4115,6 +4225,9 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	 * enables it again.
 	 */
 	params->ldch_on = false;
+	/* Both meshes are programmed again by their first block. */
+	params->ldch.live = false;
+	params->cac.live = false;
 	/*
 	 * HDR merge starts off in every stream, as vendor's CSI setup writes
 	 * the merge control for the input mode it finds (0 for one exposure).
