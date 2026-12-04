@@ -158,4 +158,8 @@ set `VAR_DIR` to the variants directory).
 - Redaction of `round2/board-test/ssh-session-tail.txt` (awaiting Peyton; it is
   outside the repos and never committed).
 - VM cleanup: `/tmp/p6-claude` and `~/libcamera/build-p6`.
-- Phase 5 HDR merge and LDCH stay parked.
+- Phase 5 HDR merge and LDCH stay parked. LDCH is PARKED (not VERDICT-verified): first LDCH
+  frame stalls rawrd with LDCH_STS MAP_ERR and the mesh fetch never completes; the vendor
+  kernel is also stuck at frame 0; all register differences ruled out (ldch-rootcause5.md,
+  ldch-base10-board.md, ldch-acqh-board.md, ldch-fetch.md); needs a working reference
+  (BSP/sensor where LDCH runs).
