@@ -3846,17 +3846,14 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
 
 /*
  * Whether the ISP input carries two exposures of every frame for the HDR
- * merge to combine. It does not: this driver feeds the ISP one exposure
- * (sensor to the CSI receiver to the ISP, no second exposure and no HDR
- * mode of the input mux). It becomes true when the rkcif side and the ISP
- * input mux present a second exposure of each frame (vendor csi.c's
- * HDR_RDBK_FRAME2 and HDR_FRAMEX2_DDR modes, the TDM path), and that is not
- * part of the params work. rkisp2_params_hdrmge() is the only user, so
- * the later feed work changes this function only.
+ * merge to combine: only in the two-exposure readback (rkisp2-dmarx.c
+ * rawrd_hdr_x2, vendor HDR_RDBK_FRAME2), where every read takes a long and
+ * a short raw buffer. The normal stream (VICAP to rawrd0, one exposure)
+ * never does. rkisp2_params_hdrmge() is the only user.
  */
 static bool rkisp2_hdr_two_exposures(const struct rkisp2_device *rkisp2)
 {
-	return false;
+	return READ_ONCE(rkisp2->dmarx.hdr_x2);
 }
 
 /* The GAIN_CTRL read-modify-write of the merge, minus the status bit. */

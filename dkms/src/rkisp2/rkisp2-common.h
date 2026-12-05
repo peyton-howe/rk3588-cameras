@@ -293,6 +293,10 @@ struct rkisp2_dmarx_chan {
  * @wd_retried:	the watchdog dropped a frame and started the next read, and
  *		no frame has ended since
  * @kick_jiffies: when the read in flight was started
+ * @hdr_x2:	two-exposure readback (module parameter rawrd_hdr_x2, latched
+ *		when the first channel starts): every read takes one buffer
+ *		from rawrd1 (long, MI_RAW0) and one from rawrd0 (short,
+ *		MI_RAW2), vendor HDR_RDBK_FRAME2, and the HDR merge may run
  * @wq:		the watchdog's own ordered workqueue
  * @watchdog:	the readback watchdog (rkisp2_rdbk_watchdog())
  */
@@ -307,6 +311,7 @@ struct rkisp2_dmarx {
 	bool stalled;
 	bool wd_retried;
 	unsigned long kick_jiffies;
+	bool hdr_x2;
 	struct workqueue_struct *wq;
 	struct delayed_work watchdog;
 };

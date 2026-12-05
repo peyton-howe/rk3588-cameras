@@ -220,7 +220,13 @@ static void rkisp2_rawrd_select(struct rkisp2_dmarx_chan *chan)
 	use_uncompress = rkisp2_rawrd_mipi_dt(chan->fmt->fourcc) !=
 			 RKISP2_CIF_CSI2_DT_RAW8;
 
-	val |= SW_CSI_RAW_RD_CH_SEL(chan->cfg->channel_sel);
+	/*
+	 * Two-exposure reads keep the select at 0, the value vendor's driver
+	 * never changes (it writes only bit 2 of this register); the channel
+	 * select is for a single read from a channel other than MI_RAW2.
+	 */
+	val |= SW_CSI_RAW_RD_CH_SEL(rkisp2->dmarx.hdr_x2 ? 0 :
+				    chan->cfg->channel_sel);
 	if (use_uncompress)
 		val |= RKISP2_CIF_ISP_CSI_RAW_RD_UNCOMPRESS |
 		       RKISP2_CIF_ISP_CSI_RAW_RD_LE_ALIGN;
@@ -303,6 +309,23 @@ MODULE_PARM_DESC(rawrd_queue_max,
 		 "Raw buffers that may wait for the ISP; above it the oldest is returned unread and counted in rawrd_frameloss (default 1, 0 = no limit)");
 
 /*
+ * Two-exposure readback for the HDR merge (vendor HDR_RDBK_FRAME2,
+ * rkisp.c rkisp_trigger_read_back() and rkisp_rdbk_isr()): each read takes
+ * the long exposure from rawrd1 (MI_RAW0, vendor rawrd0_m, the BUF_MIDDLE
+ * frame of an HDR_X2 VICAP) and the short one from rawrd0 (MI_RAW2, vendor
+ * rawrd2_s), with the CSI2RX input mode 5 instead of 4. Off: one exposure,
+ * as libcamera uses it. Read when the first rawrd channel starts.
+ */
+static bool rawrd_hdr_x2;
+module_param(rawrd_hdr_x2, bool, 0644);
+MODULE_PARM_DESC(rawrd_hdr_x2,
+		 "Read two exposures per frame, long from rawrd1 and short from rawrd0, for the HDR merge (default off)");
+
+/* CSI2RX_CTRL0 input modes of a readback (vendor enum hdr_op_mode) */
+#define RKISP2_IBUF_RDBK_FRAME1	4
+#define RKISP2_IBUF_RDBK_FRAME2	5
+
+/*
  * Readback watchdog: a frame still in flight this long after its read
  * started is given up (rkisp2_rdbk_watchdog()). A read takes one frame of
  * ISP time, ~18 ms at 4608x2592 and under 60 ms even at the lowest ISP
@@ -347,9 +370,34 @@ static bool rkisp2_rdbk_streaming(struct rkisp2_dmarx *dmarx)
 }
 
 /*
+ * Two-exposure reads (dmarx->lock held): whether both the long and the short
+ * channel stream and have a buffer waiting, so a read never pairs a long
+ * exposure with nothing.
+ */
+static bool rkisp2_rdbk_pair_ready(struct rkisp2_dmarx *dmarx)
+{
+	static const enum rkisp2_rawrd_id ids[] = {
+		RKISP2_RAWRD0, RKISP2_RAWRD1,
+	};
+	unsigned int i;
+	bool ready = true;
+
+	for (i = 0; i < ARRAY_SIZE(ids) && ready; i++) {
+		struct rkisp2_dmarx_chan *chan = &dmarx->chan[ids[i]];
+
+		spin_lock(&chan->buf_lock);
+		ready = chan->streaming && !chan->curr_buf &&
+			!list_empty(&chan->buf_queue);
+		spin_unlock(&chan->buf_lock);
+	}
+	return ready;
+}
+
+/*
  * Start the next read (dmarx->lock held): only with no frame in flight, on
- * every streaming channel that has a buffer waiting. This is the only place
- * a read starts. Returns true if one was started.
+ * every streaming channel that has a buffer waiting (with hdr_x2: only once
+ * both exposures have one). This is the only place a read starts. Returns
+ * true if one was started.
  */
 static bool rkisp2_rdbk_kick(struct rkisp2_device *rkisp2)
 {
@@ -359,6 +407,8 @@ static bool rkisp2_rdbk_kick(struct rkisp2_device *rkisp2)
 
 	lockdep_assert_held(&dmarx->lock);
 	if (dmarx->busy || dmarx->stalled)
+		return false;
+	if (dmarx->hdr_x2 && !rkisp2_rdbk_pair_ready(dmarx))
 		return false;
 
 	for (i = 0; i < dmarx->num_chans; i++) {
@@ -791,6 +841,7 @@ static void rkisp2_rawrd_stop_streaming(struct vb2_queue *queue)
 		dmarx->busy = false;
 		dmarx->stalled = false;
 		dmarx->wd_retried = false;
+		dmarx->hdr_x2 = false;
 	}
 	spin_unlock_irq(&dmarx->lock);
 	/* the watchdog never takes stream_lock */
@@ -844,6 +895,8 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 		dmarx->busy = false;
 		dmarx->stalled = false;
 		dmarx->wd_retried = false;
+		dmarx->hdr_x2 = READ_ONCE(rawrd_hdr_x2) &&
+				dmarx->num_chans > RKISP2_RAWRD1;
 	}
 	chan->streaming = true;
 	if (rkisp2_rdbk_kick(rkisp2))
@@ -853,7 +906,9 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 	// Enable CSI2 Receiver
 	val = rkisp2_read(rkisp2,  CSI2RX_CTRL0);
 	val &= ~SW_IBUF_OP_MODE(0xf);
-	val |= SW_IBUF_OP_MODE(4) | SW_CSI2RX_EN | SW_DMA_2FRM_MODE(0);
+	val |= SW_IBUF_OP_MODE(dmarx->hdr_x2 ? RKISP2_IBUF_RDBK_FRAME2 :
+					       RKISP2_IBUF_RDBK_FRAME1) |
+	       SW_CSI2RX_EN | SW_DMA_2FRM_MODE(0);
 	rkisp2_write(rkisp2, CSI2RX_CTRL0, val);
 
 	mutex_unlock(&rkisp2->stream_lock);
