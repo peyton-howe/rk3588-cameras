@@ -280,13 +280,21 @@ static void rkisp2_rawrd_program_buffer(struct rkisp2_dmarx_chan *chan,
 	}
 }
 
+/*
+ * Program @buf on @chan. @trigger: also start the read (MIPI_CTRL is
+ * CSI2RX_CTRL0, and a write with OUTPUT_ENA set starts one). A
+ * two-exposure read programs both channels first and starts once
+ * (rkisp2_rdbk_trigger_x2()).
+ */
 static void rkisp2_rawrd_update_mi(struct rkisp2_dmarx_chan *chan,
-				   struct rkisp2_buffer *buf)
+				   struct rkisp2_buffer *buf, bool trigger)
 {
 	if (!buf)
 		return;
 
 	rkisp2_rawrd_program_buffer(chan, buf);
+	if (!trigger)
+		return;
 
 	rkisp2_write(chan->rkisp2, RKISP2_CIF_MIPI_CTRL,
 		     rkisp2_read(chan->rkisp2, RKISP2_CIF_MIPI_CTRL) |
@@ -394,6 +402,28 @@ static bool rkisp2_rdbk_pair_ready(struct rkisp2_dmarx *dmarx)
 }
 
 /*
+ * Start a two-exposure read (dmarx->lock held, both bases programmed, the
+ * ISP idle), as vendor rkisp_trigger_read_back() does for HDR_RDBK_FRAME2:
+ * the merge goes to X2 mode from the input mode, not from the params
+ * (rkisp.c:752-776; csi.c:639-662), with a forced shadow update when that
+ * changes it (rkisp.c:773-777, :921-924). Then one CSI2RX_CTRL0 write with
+ * input mode 5 and the enable starts the read (rkisp.c:955-964). Each extra
+ * CTRL0 write with the enable starts another read, so it is written once,
+ * after both bases.
+ */
+static void rkisp2_rdbk_trigger_x2(struct rkisp2_device *rkisp2)
+{
+	u32 val;
+
+	rkisp2_params_hdrmge_rdbk_x2(&rkisp2->params);
+
+	val = rkisp2_read(rkisp2, CSI2RX_CTRL0);
+	val &= ~(SW_IBUF_OP_MODE(0xf) | SW_DMA_2FRM_MODE(0x3));
+	val |= SW_IBUF_OP_MODE(RKISP2_IBUF_RDBK_FRAME2) | SW_CSI2RX_EN;
+	rkisp2_write(rkisp2, CSI2RX_CTRL0, val);
+}
+
+/*
  * Start the next read (dmarx->lock held): only with no frame in flight, on
  * every streaming channel that has a buffer waiting (with hdr_x2: only once
  * both exposures have one). This is the only place a read starts. Returns
@@ -428,11 +458,13 @@ static bool rkisp2_rdbk_kick(struct rkisp2_device *rkisp2)
 		chan->curr_buf = buf;
 		spin_unlock(&chan->buf_lock);
 
-		rkisp2_rawrd_update_mi(chan, buf);
+		rkisp2_rawrd_update_mi(chan, buf, !dmarx->hdr_x2);
 		kicked = true;
 	}
 	if (!kicked)
 		return false;
+	if (dmarx->hdr_x2)
+		rkisp2_rdbk_trigger_x2(rkisp2);
 
 	dmarx->busy = true;
 	dmarx->vstart = false;
@@ -623,6 +655,18 @@ static void rkisp2_rdbk_watchdog(struct work_struct *work)
 	rkisp2_params_cac_trace_wd(&rkisp2->params);
 	/* LDCH on: the stalled frame's LDCH_STS (MAP_ERR) for regs/ldch */
 	rkisp2_params_ldch_wd(&rkisp2->params);
+	/* two exposures: the read's input setup, streaming (not after stop) */
+	if (dmarx->hdr_x2)
+		dev_warn(rkisp2->dev,
+			 "readback x2: CTRL0 0x%08x RAW_RD_CTRL 0x%08x HDRMGE_CTRL 0x%08x GAIN_CTRL 0x%08x RAW0 0x%08x/0x%08x RAW2 0x%08x/0x%08x\n",
+			 rkisp2_read(rkisp2, CSI2RX_CTRL0),
+			 rkisp2_read(rkisp2, CSI2RX_RAW_RD_CTRL),
+			 rkisp2_read(rkisp2, ISP3X_HDRMGE_CTRL),
+			 rkisp2_read(rkisp2, ISP3X_GAIN_CTRL),
+			 rkisp2_read(rkisp2, MI_RAW0_RD_BASE),
+			 rkisp2_read(rkisp2, MI_RAW0_RD_BASE_SHD),
+			 rkisp2_read(rkisp2, MI_RAW2_RD_BASE),
+			 rkisp2_read(rkisp2, MI_RAW2_RD_BASE_SHD));
 	rkisp2_rdbk_retire(rkisp2, VB2_BUF_STATE_ERROR);
 	if (dmarx->wd_retried) {
 		dmarx->stalled = true;
@@ -682,6 +726,24 @@ void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced)
 	if (dmarx->busy && !dmarx->vstart)
 		dmarx->ends_mask |= RKISP2_CIF_MI_FRAME(cap);
 	spin_unlock_irqrestore(&dmarx->lock, flags);
+}
+
+/*
+ * Whether the ISP input is (or, with no rawrd channel streaming yet, is
+ * about to be) a two-exposure readback. rawrd's vb2 queue needs a buffer
+ * before it starts, so its stream start, which latches hdr_x2, usually
+ * comes after the ISP start has applied the first params buffer: the
+ * module parameter stands in for the latch until then.
+ */
+bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	unsigned int i;
+
+	for (i = 0; i < dmarx->num_chans; i++)
+		if (READ_ONCE(dmarx->chan[i].streaming))
+			return READ_ONCE(dmarx->hdr_x2);
+	return READ_ONCE(rawrd_hdr_x2) && dmarx->num_chans > RKISP2_RAWRD1;
 }
 
 /* ISP V_START handled: the frame in flight has started. */
@@ -870,6 +932,7 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 	struct rkisp2_device *rkisp2 = chan->rkisp2;
 	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
 	struct media_entity *entity = &chan->vnode.vdev.entity;
+	bool x2;
 	int ret;
 	u32 val;
 
@@ -901,15 +964,23 @@ static int rkisp2_rawrd_start_streaming(struct vb2_queue *queue,
 	chan->streaming = true;
 	if (rkisp2_rdbk_kick(rkisp2))
 		rkisp2->debug.rawrd_kick_idle++;
+	x2 = dmarx->hdr_x2;
 	spin_unlock_irq(&dmarx->lock);
 
-	// Enable CSI2 Receiver
-	val = rkisp2_read(rkisp2,  CSI2RX_CTRL0);
-	val &= ~SW_IBUF_OP_MODE(0xf);
-	val |= SW_IBUF_OP_MODE(dmarx->hdr_x2 ? RKISP2_IBUF_RDBK_FRAME2 :
-					       RKISP2_IBUF_RDBK_FRAME1) |
-	       SW_CSI2RX_EN | SW_DMA_2FRM_MODE(0);
-	rkisp2_write(rkisp2, CSI2RX_CTRL0, val);
+	/*
+	 * Enable CSI2 Receiver. Not for two-exposure reads: every write with
+	 * the enable starts a read, and here it would start one with no
+	 * buffer programmed (the first channel of a pair starts alone) or a
+	 * second one behind the read just kicked. Their kick writes the input
+	 * mode and the enable (rkisp2_rdbk_trigger_x2()).
+	 */
+	if (!x2) {
+		val = rkisp2_read(rkisp2,  CSI2RX_CTRL0);
+		val &= ~SW_IBUF_OP_MODE(0xf);
+		val |= SW_IBUF_OP_MODE(RKISP2_IBUF_RDBK_FRAME1) |
+		       SW_CSI2RX_EN | SW_DMA_2FRM_MODE(0);
+		rkisp2_write(rkisp2, CSI2RX_CTRL0, val);
+	}
 
 	mutex_unlock(&rkisp2->stream_lock);
 	return 0;

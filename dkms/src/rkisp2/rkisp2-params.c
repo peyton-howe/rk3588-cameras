@@ -3849,11 +3849,13 @@ static void rkisp2_params_bay3d(struct rkisp2_params *params,
  * merge to combine: only in the two-exposure readback (rkisp2-dmarx.c
  * rawrd_hdr_x2, vendor HDR_RDBK_FRAME2), where every read takes a long and
  * a short raw buffer. The normal stream (VICAP to rawrd0, one exposure)
- * never does. rkisp2_params_hdrmge() is the only user.
+ * never does. Before rawrd starts (the ISP start applies the first params
+ * buffer first) it follows the module parameter. rkisp2_params_hdrmge() is
+ * the only user.
  */
-static bool rkisp2_hdr_two_exposures(const struct rkisp2_device *rkisp2)
+static bool rkisp2_hdr_two_exposures(struct rkisp2_device *rkisp2)
 {
-	return READ_ONCE(rkisp2->dmarx.hdr_x2);
+	return rkisp2_dmarx_hdr_x2(rkisp2);
 }
 
 /* The GAIN_CTRL read-modify-write of the merge, minus the status bit. */
@@ -3878,13 +3880,15 @@ static void rkisp2_params_hdrmge_gain(struct rkisp2_params *params, bool on)
  * here may do that on a single exposure: the merge would combine the frame
  * with itself, a wrong image that looks like a successful enable.
  *
- * So the coefficients are always programmed, and the module is enabled
- * together with its gain bit only when rkisp2_hdr_two_exposures() says the
- * ISP is fed two exposures and LDCH is not on (gain is refused while LDCH
- * is on). Otherwise the module is left disabled and the driver logs once
- * per stream. The block is accepted either way. Disable clears the enable
- * and the gain bit and leaves the coefficients. Both cores get everything:
- * no coordinates here.
+ * So the coefficients are always programmed. When rkisp2_hdr_two_exposures()
+ * says the ISP is fed two exposures, the module is on in X2 mode whatever
+ * the block says (the input mode needs it; each read also enforces it,
+ * rkisp2_params_hdrmge_rdbk_x2()), and an enabled block adds the gain bit
+ * unless LDCH is on (gain is refused while LDCH is on). With one exposure
+ * the module is left disabled and the driver logs once per stream. The
+ * block is accepted either way. Disable clears the gain bit, and the enable
+ * with one exposure, and leaves the coefficients. Both cores get
+ * everything: no coordinates here.
  */
 static void rkisp2_params_hdrmge(struct rkisp2_params *params,
 				 union rkisp2_params_block block)
@@ -3896,7 +3900,14 @@ static void rkisp2_params_hdrmge(struct rkisp2_params *params,
 	u32 ctrl;
 
 	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
-		params->hdrmge_ctrl &= ~RKISP2_HDRMGE_EN;
+		params->hdrmge_want = false;
+		/*
+		 * Two exposures keep the module in X2 mode (the input mode
+		 * needs it, rkisp2_params_hdrmge_rdbk_x2()); only the gain bit
+		 * goes.
+		 */
+		if (!rkisp2_hdr_two_exposures(rkisp2))
+			params->hdrmge_ctrl &= ~RKISP2_HDRMGE_EN;
 		rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, params->hdrmge_ctrl);
 		if (params->hdrmge_on)
 			rkisp2_params_hdrmge_gain(params, false);
@@ -3936,9 +3947,14 @@ static void rkisp2_params_hdrmge(struct rkisp2_params *params,
 
 	two = rkisp2_hdr_two_exposures(rkisp2);
 	merge = two && !rkisp2_params_ldch_active(params);
+	params->hdrmge_want = true;
 
+	/*
+	 * With two exposures the module is on in X2 mode even while LDCH
+	 * refuses the gain bit: vendor sets it from the input mode alone.
+	 */
 	ctrl = arg->s_base ? RKISP2_HDRMGE_S_BASE : 0;
-	if (merge)
+	if (two)
 		ctrl |= RKISP2_HDRMGE_EN | RKISP2_HDRMGE_MODE_X2;
 	params->hdrmge_ctrl = ctrl;
 	rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, ctrl);
@@ -3998,6 +4014,36 @@ static void rkisp2_params_cfg_upd(struct rkisp2_params *params)
 			      ~(ISP3X_LDCH_EN | ISP3X_LDCH_FORCE_UPD);
 		rkisp2_write(rkisp2, ISP3X_LDCH_STS, sts);
 	}
+}
+
+/*
+ * Two-exposure readback, before every read (rkisp2_rdbk_kick(), dmarx->lock
+ * held, the ISP idle): input mode 5 needs the merge in X2 mode. Vendor sets
+ * HDRMGE_CTRL EN|MODE_FRAMEX2 from the input mode in the CSI setup and in
+ * every readback trigger (csi.c:639-662, rkisp.c:752-776), never from the
+ * params, which only change s_base (isp_params_v3x.c:2583-2588). Here the
+ * first params buffer is usually applied before rawrd starts, and a stream
+ * may have no HDRMGE block at all, so the read sets the mode itself. The
+ * gain bit follows when the last block enabled the merge and LDCH is off.
+ * A change forces the shadow update, as vendor's mode change does
+ * (rkisp.c:773-777, :921-924).
+ */
+void rkisp2_params_hdrmge_rdbk_x2(struct rkisp2_params *params)
+{
+	struct rkisp2_device *rkisp2 = params->rkisp2;
+	u32 ctrl = params->hdrmge_ctrl | RKISP2_HDRMGE_EN |
+		   RKISP2_HDRMGE_MODE_X2;
+	bool merge = params->hdrmge_want && !rkisp2_params_ldch_active(params);
+
+	if (ctrl == params->hdrmge_ctrl && merge == params->hdrmge_on)
+		return;
+
+	params->hdrmge_ctrl = ctrl;
+	rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, ctrl);
+	if (merge || params->hdrmge_on)
+		rkisp2_params_hdrmge_gain(params, merge);
+	params->hdrmge_on = merge;
+	rkisp2_params_cfg_upd(params);
 }
 
 /*
@@ -4372,6 +4418,7 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 	 */
 	params->hdrmge_ctrl = 0;
 	params->hdrmge_on = false;
+	params->hdrmge_want = false;
 	params->hdrmge_logged = false;
 	rkisp2_write(rkisp2, ISP3X_HDRMGE_CTRL, 0);
 	rkisp2_write(rkisp2, ISP3X_LDCH_STS,
