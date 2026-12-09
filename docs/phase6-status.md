@@ -133,7 +133,7 @@ set `VAR_DIR` to the variants directory).
 
 - Board: libcamera `4f1de568` (GOC fix) on top of `1f4a529a`/`2b3d763f`; link 750 MHz.
 - Functional verification is COMPLETE at 750 MHz except the parked blocks. Final map
-  (`hw-block-coverage.md`): 53 VERIFIED-750, 5 PARKED (CAC, LDCH, HDRMGE, CAC/LDCH
+  (`hw-block-coverage.md`): 53 VERIFIED-750 + CAC VERIFIED + HDRMGE VERIFIED-DRIVER (Dec 9), 3 PARKED (LDCH, LDCH
   mesh DMA, unite), 1 NOT SUPPORTED (SP: the pipeline opens mainpath only), 1 NOT
   COVERED (CSI link counters).
 - Evidence: `lastgaps.md` (BLS stats, CROP, SP, AE_LITE), `thr750.md` (3DNR throughput,
@@ -158,8 +158,12 @@ set `VAR_DIR` to the variants directory).
 - Redaction of `round2/board-test/ssh-session-tail.txt` (awaiting Peyton; it is
   outside the repos and never committed).
 - VM cleanup: `/tmp/p6-claude` and `~/libcamera/build-p6`.
-- Phase 5 HDR merge and LDCH stay parked. LDCH is PARKED (not VERDICT-verified): first LDCH
+- Phase 5 HDR merge is now VERIFIED-DRIVER and CAC VERIFIED (Dec 9). LDCH stays parked. LDCH is PARKED (not VERDICT-verified): first LDCH
   frame stalls rawrd with LDCH_STS MAP_ERR and the mesh fetch never completes; the vendor
   kernel is also stuck at frame 0; all register differences ruled out (ldch-rootcause5.md,
   ldch-base10-board.md, ldch-acqh-board.md, ldch-fetch.md); needs a working reference
   (BSP/sensor where LDCH runs).
+
+## Dec 9 PT update
+
+- Dec 9 PT: HDR PASS (hdr-rc aeed5bb, board6); CAC PASS in kernel+libcamera; LDCH parked. Branch hdr-rc is local, not merged; libcamera does not use x2 yet. Install helper (rawrd_hdr_x2 allowlist, round2-run-hdr, hdr fixtures) is activated on the board. NEXT: decide whether to merge hdr-rc into rkisp2-isp30-pdaf; AE stage 6/7; 1002 MHz re-baseline (cable); libcamera early-stream stall; FORK_SHA bump.
