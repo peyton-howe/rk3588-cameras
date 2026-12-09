@@ -4460,6 +4460,16 @@ void rkisp2_params_post_configure(struct rkisp2_params *params)
 		return;
 
 	rkisp2_params_configure(params, buf, RKISP2_PARAMS_CONFIG_PRIO_POST);
+
+	/*
+	 * The stream-start buffer is fully applied now (PRE blocks in
+	 * pre_configure, POST blocks here) and off the list: hand it back.
+	 * rkisp2_params_configure() completes only PRIO_NONE buffers, so
+	 * without this a params buffer queued before STREAMON stayed active
+	 * until STREAMOFF (vb2 "leaving buffer 0 in active state"), as upstream
+	 * rkisp1_params_post_configure() avoids by completing it.
+	 */
+	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
 /*

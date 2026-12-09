@@ -539,17 +539,17 @@ static void rkisp2_rdbk_ended(struct rkisp2_device *rkisp2, u32 ends)
 }
 
 /*
- * Keep at most rawrd_queue_max buffers waiting on @chan (dmarx->lock held):
- * return the oldest unread.
+ * Return the oldest waiting buffer of @chan unread if more than @max wait
+ * (dmarx->lock held). Returns whether one was returned.
  */
-static void rkisp2_rdbk_trim(struct rkisp2_device *rkisp2,
-			     struct rkisp2_dmarx_chan *chan)
+static bool rkisp2_rdbk_drop_oldest(struct rkisp2_device *rkisp2,
+				    struct rkisp2_dmarx_chan *chan,
+				    unsigned int max)
 {
-	unsigned int max = READ_ONCE(rawrd_queue_max);
-	struct rkisp2_buffer *buf;
+	struct rkisp2_buffer *buf = NULL;
 
 	spin_lock(&chan->buf_lock);
-	while (max && chan->queued > max) {
+	if (chan->queued > max) {
 		buf = list_first_entry(&chan->buf_queue, struct rkisp2_buffer,
 				       queue);
 		list_del(&buf->queue);
@@ -558,6 +558,52 @@ static void rkisp2_rdbk_trim(struct rkisp2_device *rkisp2,
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
 	spin_unlock(&chan->buf_lock);
+	return buf;
+}
+
+static unsigned int rkisp2_rdbk_waiting(struct rkisp2_dmarx_chan *chan)
+{
+	unsigned int n;
+
+	spin_lock(&chan->buf_lock);
+	n = chan->queued;
+	spin_unlock(&chan->buf_lock);
+	return n;
+}
+
+/*
+ * Keep at most rawrd_queue_max buffers waiting on @chan (dmarx->lock held):
+ * return the oldest unread.
+ *
+ * Two-exposure reads pair the long and the short buffers in queue order, so
+ * they are only dropped as pairs, once both channels are over the limit.
+ * Trimming one channel alone (board hdr-rc-board5: a short buffer requeued
+ * before its long partner) dropped a short exposure and left every later
+ * read pairing a long frame with the next short one (rawrd_frameloss +1 in
+ * three of six X2 runs). A channel ahead of its partner waits instead; vb2
+ * bounds it by the buffers userspace has.
+ */
+static void rkisp2_rdbk_trim(struct rkisp2_device *rkisp2,
+			     struct rkisp2_dmarx_chan *chan)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	unsigned int max = READ_ONCE(rawrd_queue_max);
+	struct rkisp2_dmarx_chan *s, *l;
+
+	if (!max)
+		return;
+	if (!dmarx->hdr_x2) {
+		while (rkisp2_rdbk_drop_oldest(rkisp2, chan, max))
+			;
+		return;
+	}
+
+	s = &dmarx->chan[RKISP2_RAWRD0];
+	l = &dmarx->chan[RKISP2_RAWRD1];
+	while (rkisp2_rdbk_waiting(s) > max && rkisp2_rdbk_waiting(l) > max) {
+		rkisp2_rdbk_drop_oldest(rkisp2, s, max);
+		rkisp2_rdbk_drop_oldest(rkisp2, l, max);
+	}
 }
 
 /* Return every waiting raw buffer unread (dmarx->lock held). */
