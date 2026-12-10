@@ -272,6 +272,15 @@ static int rkisp2_debug_dump_isp_regs_show(struct seq_file *m, void *p)
 		RKISP2_DEBUG_REG3X(HDRMGE_DIFF_Y16),
 		RKISP2_DEBUG_REG3X(HDRMGE_OVER_Y0),
 		RKISP2_DEBUG_REG3X(HDRMGE_OVER_Y16),
+		/*
+		 * Readback input: CTRL0 bits 11:8 input mode (4 one exposure,
+		 * 5 two), RAW_RD_CTRL channel select, the long (RAW0) and
+		 * short (RAW2) read bases.
+		 */
+		{ CSI2RX_CTRL0, 0, "CSI2RX_CTRL0" },
+		{ CSI2RX_RAW_RD_CTRL, 0, "CSI2RX_RAW_RD_CTRL" },
+		{ MI_RAW0_RD_BASE, 0, "MI_RAW0_RD_BASE" },
+		{ MI_RAW2_RD_BASE, 0, "MI_RAW2_RD_BASE" },
 		/* BAY3D (CTRL bit 0 enable) and its in-place 3DNR buffers */
 		RKISP2_DEBUG_REG3X(BAY3D_CTRL),
 		RKISP2_DEBUG_REG3X(BAY3D_KALRATIO),
@@ -603,6 +612,9 @@ void rkisp2_debug_init(struct rkisp2_device *rkisp2)
 			     &debug->rawrd_watchdog);
 	debugfs_create_ulong("params_latched", 0444, debug->debugfs_dir,
 			     &rkisp2->params.rdbk_latched);
+	/* Whether the running readback takes two exposures per frame. */
+	debugfs_create_bool("rawrd_hdr_x2", 0444, debug->debugfs_dir,
+			    &rkisp2->dmarx.hdr_x2);
 	debugfs_create_ulong("stats3a_hist_ch0_count", 0444, debug->debugfs_dir,
 			     &debug->stats3a_hist_ch0_count);
 	debugfs_create_ulong("stats3a_hist_ch1_count", 0444, debug->debugfs_dir,

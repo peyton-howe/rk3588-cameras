@@ -293,6 +293,10 @@ struct rkisp2_dmarx_chan {
  * @wd_retried:	the watchdog dropped a frame and started the next read, and
  *		no frame has ended since
  * @kick_jiffies: when the read in flight was started
+ * @hdr_x2:	two-exposure readback (module parameter rawrd_hdr_x2, latched
+ *		when the first channel starts): every read takes one buffer
+ *		from rawrd1 (long, MI_RAW0) and one from rawrd0 (short,
+ *		MI_RAW2), vendor HDR_RDBK_FRAME2, and the HDR merge may run
  * @wq:		the watchdog's own ordered workqueue
  * @watchdog:	the readback watchdog (rkisp2_rdbk_watchdog())
  */
@@ -307,6 +311,7 @@ struct rkisp2_dmarx {
 	bool stalled;
 	bool wd_retried;
 	unsigned long kick_jiffies;
+	bool hdr_x2;
 	struct workqueue_struct *wq;
 	struct delayed_work watchdog;
 };
@@ -666,11 +671,13 @@ struct rkisp2_params {
 	/*
 	 * HDR merge: the HDRMGE_CTRL value the driver last wrote (the register
 	 * can read back hardware status bits that are never written back),
-	 * whether the merge is running (module and gain bit on), and whether
-	 * the "left disabled" message was logged in this stream.
+	 * whether the merge is running (module and gain bit on), whether the
+	 * last HDRMGE block enabled it (hdrmge_want), and whether the "left
+	 * disabled" message was logged in this stream.
 	 */
 	u32 hdrmge_ctrl;
 	bool hdrmge_on;
+	bool hdrmge_want;
 	bool hdrmge_logged;
 
 	u32 apply_seq;
@@ -1049,9 +1056,11 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
 void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
+bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
 void rkisp2_params_ldch_wd(struct rkisp2_params *params);
+void rkisp2_params_hdrmge_rdbk_x2(struct rkisp2_params *params);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
 
 /* TEMPORARY: hard IRQ time counters (isr_time module param). */
