@@ -2359,6 +2359,16 @@ def defaults_yaml(iq, raw, iq_path):
         y.append('        - ct: %d                # %s' % (ct, name))
         y.append('          offsets: [ 0, 0, 0 ]')
         y.append('          gains: [ %g, %g ]' % (r_, b_))
+    lr = scene(iq)['wb_v21']['autoPara']['limitRange']
+    y.append('      # rkaiq wb_v21 autoPara: limitRange min/max R, G, B, Y, lscBypassEnable, blkStatisticsEnable.\n'
+             '      #   source awb_meas (the AWB_MEAS block, default) or rawawb (the RAWAWB block).')
+    y.append('      source: awb_meas')
+    y.append('      rawawb:')
+    y.append('        limits:')
+    y.append('          min: %s' % _yl([lr['minR'][0], lr['minG'][0], lr['minB'][0], lr['minY'][0]]))
+    y.append('          max: %s' % _yl([lr['maxR'][0], lr['maxG'][0], lr['maxB'][0], lr['maxY'][0]]))
+    y.append('        lscBypass: %s' % ('true' if scene(iq)['wb_v21']['autoPara']['lscBypassEnable'] else 'false'))
+    y.append('        blockAllPixels: false')
     files['awb.yaml'] = '\n'.join(y) + '\n'
 
     c = cac_cfg(iq)
