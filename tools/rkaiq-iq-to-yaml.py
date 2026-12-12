@@ -2367,7 +2367,9 @@ def defaults_yaml(iq, raw, iq_path):
     y.append('        limits:')
     y.append('          min: %s' % _yl([lr['minR'][0], lr['minG'][0], lr['minB'][0], lr['minY'][0]]))
     y.append('          max: %s' % _yl([lr['maxR'][0], lr['maxG'][0], lr['maxB'][0], lr['maxY'][0]]))
-    y.append('        lscBypass: %s' % ('true' if scene(iq)['wb_v21']['autoPara']['lscBypassEnable'] else 'false'))
+    # Not the IQ lscBypassEnable (0): AWB_MEAS measures before LSC and RAWAWB after it
+    # unless bypassed; on the board bypass matches AWB_MEAS within 5 % (LSC on: 18 / 23 %).
+    y.append('        lscBypass: true')
     y.append('        blockAllPixels: false')
     files['awb.yaml'] = '\n'.join(y) + '\n'
 
