@@ -314,6 +314,8 @@ struct rkisp2_dmarx {
 	bool hdr_x2;
 	struct workqueue_struct *wq;
 	struct delayed_work watchdog;
+	/* woken when the frame in flight retires (rkisp2_rdbk_retire()) */
+	wait_queue_head_t idle;
 };
 
 /*
@@ -763,6 +765,7 @@ struct rkisp2_debug {
 	unsigned long rawrd_kick_isr;
 	unsigned long rawrd_kick_idle;
 	unsigned long rawrd_watchdog;
+	unsigned long rawrd_stop_timeout;
 	unsigned long stats3a_hist_ch0_count;
 	unsigned long stats3a_hist_ch1_count;
 	unsigned long stats3a_hist_ch2_count;
