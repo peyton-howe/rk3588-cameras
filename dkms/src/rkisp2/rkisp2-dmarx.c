@@ -795,6 +795,25 @@ bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2)
 	return READ_ONCE(rawrd_hdr_x2) && dmarx->num_chans > RKISP2_RAWRD1;
 }
 
+/*
+ * Whether a readback input can end no more frames: no rawrd channel
+ * streams, so no read starts, and none is in flight. A stopping output
+ * path then waits for a frame end that never comes.
+ */
+bool rkisp2_dmarx_input_done(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	unsigned long flags;
+	bool done;
+
+	if (!dmarx->num_chans)
+		return false;
+	spin_lock_irqsave(&dmarx->lock, flags);
+	done = !dmarx->busy && !rkisp2_rdbk_streaming(dmarx);
+	spin_unlock_irqrestore(&dmarx->lock, flags);
+	return done;
+}
+
 /* ISP V_START handled: the frame in flight has started. */
 void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2)
 {

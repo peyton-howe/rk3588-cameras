@@ -1059,6 +1059,7 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
 void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
+bool rkisp2_dmarx_input_done(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
