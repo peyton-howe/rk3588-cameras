@@ -174,3 +174,5 @@ set `VAR_DIR` to the variants directory).
 
 - Dec 13 PT: RAWAWB CT sweep PASS warm+cool (awb_meas vs rawawb CT within 3.1%, stats 60/60, counters +0); thr750.sh PASS on the fixed libcamera (one 70 ms INFO stall in bin_hq run 1, no frameloss). RAWAWB libcamera enablement now fully verified. Open: V7 metering gate (bright-corner scene), 1002 MHz re-baseline (cable), FORK_SHA bump + branch cleanup, optional IMX415 DOL HDR, Unite; LDCH parked.
 - Dec 13 PT: V7 metering-mode EG-ratio gate DEFERRED by Peyton (algorithm/tuning check, needs a bright-corner scene; HW paths verified). Supersedes the V7 open item above.
+
+- Dec 14 PT: 1002 MHz re-baseline on the new cable PASS (binned ~200 fps, full 50 fps, 3DNR ratios 1.00, frameloss +0, raw clean with 0 dashes/singletons). Link set by overlays.conf. FORK_SHA fadc95204c51. Optional: re-sweep blocks at 1002 MHz.
