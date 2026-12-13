@@ -169,3 +169,5 @@ set `VAR_DIR` to the variants directory).
 - Dec 9 PT: HDR PASS (hdr-rc aeed5bb, board6); CAC PASS in kernel+libcamera; LDCH parked. Branch hdr-rc is local, not merged; libcamera does not use x2 yet. Install helper (rawrd_hdr_x2 allowlist, round2-run-hdr, hdr fixtures) is activated on the board. NEXT: decide whether to merge hdr-rc into rkisp2-isp30-pdaf; AE stage 6/7; 1002 MHz re-baseline (cable); libcamera early-stream stall; FORK_SHA bump.
 
 - Dec 12 PT: RAWAWB libcamera enablement PASS (opt-in `source: rawawb`, libcamera e919e190, tools c8ff34d; CT sweep owed). AE-on start stall not reproduced in 500 starts (not proven fixed).
+
+- Dec 13 PT: merged-tip regression PASS (hdr-rc merged, DKMS 388EE467: CAC, HDR x2, default cam). libcamera early-stream stall FIXED (stall-fix fadc9520; board A/B baseline 2/30 stalls, fixed 0/60, frameloss +0). thr750.sh not yet re-run on the fixed libcamera.
