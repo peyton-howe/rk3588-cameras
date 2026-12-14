@@ -176,3 +176,5 @@ set `VAR_DIR` to the variants directory).
 - Dec 13 PT: V7 metering-mode EG-ratio gate DEFERRED by Peyton (algorithm/tuning check, needs a bright-corner scene; HW paths verified). Supersedes the V7 open item above.
 
 - Dec 14 PT: 1002 MHz re-baseline on the new cable PASS (binned ~200 fps, full 50 fps, 3DNR ratios 1.00, frameloss +0, raw clean with 0 dashes/singletons). Link set by overlays.conf. FORK_SHA fadc95204c51. Optional: re-sweep blocks at 1002 MHz.
+
+- Dec 15 PT: dual-ISP works (imx708 ISP0 + imx415 ISP1), full+full 300 frames no loss, aggregate 1105.7 MPix/s (sensor-bound, 50.0 + 60.0 fps); single-ISP ceiling ~687 MPix/s is core-clock-bound (702 MHz; 60 fps full res would need ~750 MHz, opt-in isp-bw knobs not merged). dual-stop-fix (ISP still reading a returned raw buffer, IOMMU fault on stop) merged into rkisp2-isp30-pdaf, PASS on board (DKMS 57470EA9). Open: pure two-ISP ceiling, long dual soak.
