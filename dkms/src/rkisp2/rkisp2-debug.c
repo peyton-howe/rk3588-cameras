@@ -610,6 +610,8 @@ void rkisp2_debug_init(struct rkisp2_device *rkisp2)
 			     &debug->rawrd_kick_idle);
 	debugfs_create_ulong("rawrd_watchdog", 0444, debug->debugfs_dir,
 			     &debug->rawrd_watchdog);
+	debugfs_create_ulong("rawrd_stop_timeout", 0444, debug->debugfs_dir,
+			     &debug->rawrd_stop_timeout);
 	debugfs_create_ulong("params_latched", 0444, debug->debugfs_dir,
 			     &rkisp2->params.rdbk_latched);
 	/* Whether the running readback takes two exposures per frame. */

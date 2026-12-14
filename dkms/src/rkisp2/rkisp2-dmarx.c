@@ -503,6 +503,8 @@ static void rkisp2_rdbk_retire(struct rkisp2_device *rkisp2,
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	}
 	dmarx->busy = false;
+	/* rkisp2_rawrd_stop_streaming() waits for this */
+	wake_up(&dmarx->idle);
 }
 
 /*
@@ -737,6 +739,7 @@ static int rkisp2_rdbk_init(struct rkisp2_device *rkisp2)
 	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
 
 	spin_lock_init(&dmarx->lock);
+	init_waitqueue_head(&dmarx->idle);
 	INIT_DELAYED_WORK(&dmarx->watchdog, rkisp2_rdbk_watchdog);
 	dmarx->wq = alloc_ordered_workqueue("%s-rdbk", WQ_HIGHPRI,
 					    dev_name(rkisp2->dev));
@@ -790,6 +793,25 @@ bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2)
 		if (READ_ONCE(dmarx->chan[i].streaming))
 			return READ_ONCE(dmarx->hdr_x2);
 	return READ_ONCE(rawrd_hdr_x2) && dmarx->num_chans > RKISP2_RAWRD1;
+}
+
+/*
+ * Whether a readback input can end no more frames: no rawrd channel
+ * streams, so no read starts, and none is in flight. A stopping output
+ * path then waits for a frame end that never comes.
+ */
+bool rkisp2_dmarx_input_done(struct rkisp2_device *rkisp2)
+{
+	struct rkisp2_dmarx *dmarx = &rkisp2->dmarx;
+	unsigned long flags;
+	bool done;
+
+	if (!dmarx->num_chans)
+		return false;
+	spin_lock_irqsave(&dmarx->lock, flags);
+	done = !dmarx->busy && !rkisp2_rdbk_streaming(dmarx);
+	spin_unlock_irqrestore(&dmarx->lock, flags);
+	return done;
 }
 
 /* ISP V_START handled: the frame in flight has started. */
@@ -932,6 +954,61 @@ static void rkisp2_rawrd_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&dmarx->lock, flags);
 }
 
+/* Whether the ISP may still read @chan's buffer of the frame in flight. */
+static bool rkisp2_rawrd_reading(struct rkisp2_dmarx_chan *chan)
+{
+	bool reading;
+
+	spin_lock_irq(&chan->buf_lock);
+	reading = chan->curr_buf;
+	spin_unlock_irq(&chan->buf_lock);
+	return reading;
+}
+
+/*
+ * How long a stopping rawrd channel waits for the frame in flight to end.
+ * The read runs from memory at the ISP's pace (about 15 ms for 8 MPix), so
+ * this only expires if the ISP does not end frames at all.
+ */
+#define RKISP2_RAWRD_STOP_MS	200
+
+/*
+ * Make sure the ISP no longer reads @chan's buffer of the frame in flight
+ * (stream_lock held, @chan no longer streaming, so no new read starts on
+ * it). The buffer goes back to userspace right after, and userspace may
+ * free it: REQBUFS(0) unmaps the imported dmabuf from this ISP's IOMMU.
+ * A read still running then faults on every burst and the IOMMU cannot
+ * stall the ISP any more (dual-ISP stop hang, Dec 13 2026: ISP1 read
+ * faults at the start of its raw buffer, then "Enable stall request timed
+ * out" and a board lockup).
+ *
+ * While an output path streams (libcamera stops rawrd before the main
+ * path) the frame ends normally and rkisp2_rdbk_retire() wakes us. With no
+ * output path the ISP was already stopped and soft reset by
+ * rkisp2_isp_stop(), and nothing reads. If the frame does not end in time
+ * the ISP is stuck in it: soft reset its input and core, as the stream
+ * stop does, before the buffer is returned.
+ */
+static void rkisp2_rawrd_wait_read(struct rkisp2_dmarx_chan *chan)
+{
+	struct rkisp2_device *rkisp2 = chan->rkisp2;
+
+	if (!rkisp2_rdbk_capturing(rkisp2))
+		return;
+	if (wait_event_timeout(rkisp2->dmarx.idle, !rkisp2_rawrd_reading(chan),
+			       msecs_to_jiffies(RKISP2_RAWRD_STOP_MS)))
+		return;
+
+	rkisp2->debug.rawrd_stop_timeout++;
+	dev_warn(rkisp2->dev,
+		 "rawrd: the read in flight did not end %u ms after %s stopped: ISP soft reset before its buffer is returned\n",
+		 RKISP2_RAWRD_STOP_MS, chan->cfg->name);
+	rkisp2_write(rkisp2, RKISP2_CIF_VI_IRCL,
+		     RKISP2_CIF_VI_IRCL_MIPI_SW_RST |
+		     RKISP2_CIF_VI_IRCL_ISP_SW_RST);
+	rkisp2_write(rkisp2, RKISP2_CIF_VI_IRCL, 0x0);
+}
+
 static void rkisp2_rawrd_stop_streaming(struct vb2_queue *queue)
 {
 	struct rkisp2_dmarx_chan *chan = queue->drv_priv;
@@ -944,6 +1021,12 @@ static void rkisp2_rawrd_stop_streaming(struct vb2_queue *queue)
 	mutex_lock(&rkisp2->stream_lock);
 	spin_lock_irq(&dmarx->lock);
 	chan->streaming = false;
+	spin_unlock_irq(&dmarx->lock);
+
+	/* the ISP may be reading this channel's buffer: let it finish */
+	rkisp2_rawrd_wait_read(chan);
+
+	spin_lock_irq(&dmarx->lock);
 	last = !rkisp2_rdbk_streaming(dmarx);
 	if (last) {
 		dmarx->busy = false;

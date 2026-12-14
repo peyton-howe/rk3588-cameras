@@ -314,6 +314,8 @@ struct rkisp2_dmarx {
 	bool hdr_x2;
 	struct workqueue_struct *wq;
 	struct delayed_work watchdog;
+	/* woken when the frame in flight retires (rkisp2_rdbk_retire()) */
+	wait_queue_head_t idle;
 };
 
 /*
@@ -763,6 +765,7 @@ struct rkisp2_debug {
 	unsigned long rawrd_kick_isr;
 	unsigned long rawrd_kick_idle;
 	unsigned long rawrd_watchdog;
+	unsigned long rawrd_stop_timeout;
 	unsigned long stats3a_hist_ch0_count;
 	unsigned long stats3a_hist_ch1_count;
 	unsigned long stats3a_hist_ch2_count;
@@ -1056,6 +1059,7 @@ void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
 void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
 void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
+bool rkisp2_dmarx_input_done(struct rkisp2_device *rkisp2);
 bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2);
 void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
 void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
