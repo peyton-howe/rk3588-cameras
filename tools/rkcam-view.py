@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""rkcam-view: libcamera Python viewer, no SDL (MJPEG over HTTP). Needs only PIL.
+
+Run on the board (no other cam process may be running):
+  python3 rkcam-view.py --camera 0 --size 1920x1080 --port 8080 --stats
+then open http://<board-ip>:8080/ in a browser (stream at /stream.mjpg).
+Options: --camera 0|1  --size WxH  --scale 0.5  --fps N  --quality 80
+  --stream main|raw  --backend mjpeg|file|opencv  --out DIR --frames N
+  --stats (fps/seq-gap overlay)  --port 8080
+Backends: mjpeg (default), file (save N JPEGs to --out), opencv (cv2.imshow,
+needs cv2 + a display; not installed on the stock board).
+main stream: NV12 if supported else UYVY/YUYV, converted via PIL channel ops
+(stride-aware, no numpy). raw: SRGGB10-style Bayer, half-res 2x2 bin preview.
+PYTHONPATH=/usr/lib/python3/dist-packages if `import libcamera` fails.
+Ctrl-C/SIGTERM: queued requests are drained, then camera stop/release.
+"""
+import argparse, io, mmap, os, selectors, signal, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.append("/usr/lib/python3/dist-packages")
+import libcamera as lc
+from PIL import Image, ImageDraw
+
+p = argparse.ArgumentParser()
+p.add_argument("--camera", type=int, default=0)
+p.add_argument("--size"); p.add_argument("--fps", type=float)
+p.add_argument("--scale", type=float, default=0.5)
+p.add_argument("--quality", type=int, default=80)
+p.add_argument("--stream", choices=["main", "raw"], default="main")
+p.add_argument("--backend", choices=["mjpeg", "file", "opencv"], default="mjpeg")
+p.add_argument("--port", type=int, default=8080)
+p.add_argument("--out", default="frames"); p.add_argument("--frames", type=int, default=3)
+p.add_argument("--stats", action="store_true")
+p.add_argument("--seconds", type=float, default=0, help="auto-exit (0=run forever)")
+a = p.parse_args()
+
+stop = False
+def _sig(*_): global stop; stop = True
+signal.signal(signal.SIGINT, _sig); signal.signal(signal.SIGTERM, _sig)
+
+# ---- pixel conversion: all PIL (C) channel ops, explicit stride ----
+def to_image(mm, plane_off, fmt, w, h, stride):
+    def view(off, size): return memoryview(mm)[off:off + size]
+    if fmt == "NV12":
+        y = Image.frombuffer("L", (w, h), view(plane_off[0], stride * h), "raw", "L", stride, 1)
+        uv = Image.frombuffer("LA", (w // 2, h // 2), view(plane_off[1], stride * h // 2), "raw", "LA", stride, 1)
+        cb, cr = uv.split()
+        y = y.reduce(2)  # chroma resolution; plenty for a preview
+        return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
+    if fmt in ("UYVY", "YUYV"):
+        q = Image.frombuffer("RGBA", (w // 2, h), view(plane_off[0], stride * h), "raw", "RGBA", stride, 1)
+        c = q.split()  # 4 bytes = 2 pixels
+        if fmt == "UYVY": cb, y, cr = c[0], c[1], c[2]
+        else: y, cb, cr = c[0], c[1], c[3]
+        return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")  # w/2 x h
+    if fmt.startswith("S") and "10" in fmt or fmt.startswith("S") and "12" in fmt:
+        sh = 0.25 if "10" in fmt else 0.0625
+        if fmt.endswith("P"): raise SystemExit("packed raw (CSI2P) not supported; use unpacked SRGGB10")
+        raw = Image.frombuffer("I;16", (w, h), view(plane_off[0], stride * h), "raw", "I;16", stride, 1)
+        g = raw.convert("I").point(lambda i: i * sh).convert("L")
+        d = g.tobytes()
+        top = Image.frombuffer("LA", (w // 2, h // 2), d, "raw", "LA", 2 * w, 1)
+        bot = Image.frombuffer("LA", (w // 2, h // 2), d[w:], "raw", "LA", 2 * w, 1)
+        A, B = top.split(); C, D = bot.split()
+        m = {"SRGGB": (A, (B, C), D), "SBGGR": (D, (B, C), A),
+             "SGBRG": (C, (A, D), B), "SGRBG": (B, (A, D), C)}[fmt[:5]]
+        from PIL import ImageOps  # crude per-channel stretch stands in for AWB/gamma
+        return Image.merge("RGB", [ImageOps.autocontrast(c, 1) for c in (m[0], Image.blend(*m[1], 0.5), m[2])])
+    raise SystemExit("unsupported pixel format " + fmt)
+
+# ---- output sinks ----
+cond = threading.Condition(); latest = [None, 0]; clients = [0]
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def log_message(self, *x): pass
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            b = b'<html><body style="margin:0;background:#000"><img src="/stream.mjpg" style="max-width:100vw"></body></html>'
+            self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame"); self.end_headers()
+        clients[0] += 1; seen = 0
+        try:
+            while not stop:
+                with cond:
+                    cond.wait_for(lambda: latest[1] != seen or stop, 1.0)
+                    jpg, seen = latest[0], latest[1]
+                if jpg is None: continue
+                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
+        except OSError:
+            pass
+        finally:
+            clients[0] -= 1
+
+# ---- camera setup ----
+cm = lc.CameraManager.singleton()
+cam = cm.cameras[a.camera]
+cam.acquire()
+cfg = cam.generate_configuration([lc.StreamRole.Raw if a.stream == "raw" else lc.StreamRole.Viewfinder])
+sc = cfg.at(0); sc.buffer_count = 10
+if a.size: sc.size = lc.Size(*map(int, a.size.lower().split("x")))
+if a.stream == "main":
+    sc.pixel_format = lc.PixelFormat("NV12")
+    if cfg.validate() == lc.CameraConfiguration.Status.Invalid: raise SystemExit("invalid config")
+fmt = str(sc.pixel_format)
+if a.stream == "main" and fmt not in ("NV12", "UYVY", "YUYV"):
+    raise SystemExit("main stream format %s not handled" % fmt)
+cfg.validate(); cam.configure(cfg)
+W, H_, stride = sc.size.width, sc.size.height, sc.stride
+print("camera %d: %s %dx%d stride %d" % (a.camera, fmt, W, H_, stride), file=sys.stderr)
+stream = sc.stream
+alloc = lc.FrameBufferAllocator(cam); alloc.allocate(stream)
+bufs = alloc.buffers(stream)
+maps = {}
+for b in bufs:
+    pl = b.planes
+    size = max(x.offset + x.length for x in pl)
+    maps[b] = (mmap.mmap(pl[0].fd, size, mmap.MAP_SHARED, mmap.PROT_READ), [x.offset for x in pl])
+    if len(pl) < 2: maps[b][1].append(0)
+ctrls = {}
+if a.fps: ctrls[lc.controls.FrameDurationLimits] = (int(1e6 / a.fps),) * 2
+srv = None
+if a.backend == "mjpeg":
+    srv = ThreadingHTTPServer(("0.0.0.0", a.port), H); srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("serving http://0.0.0.0:%d/" % a.port, file=sys.stderr)
+if a.backend == "file": os.makedirs(a.out, exist_ok=True)
+cv2 = None
+if a.backend == "opencv":
+    import cv2, numpy as np
+cam.start(ctrls)
+for b in bufs:
+    r = cam.create_request(); r.add_buffer(stream, b); cam.queue_request(r)
+outstanding = len(bufs)  # (Request.reuse() stalled the ISP queue here; fresh requests per frame)
+
+sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
+n = lastseq = gaps = saved = 0; t0 = tl = time.time(); nl = 0; fps = 0.0; enc_ms = 0.0
+deadline = t0 + a.seconds if a.seconds else None
+draining = False
+while outstanding > 0:
+    if (stop or (deadline and time.time() > deadline)) and not draining:
+        draining = True; td = time.time(); print("stopping, draining %d requests" % outstanding, file=sys.stderr)
+    if draining and time.time() - td > 1.0: break  # pipeline holds a few reqs until stop(); cancel them
+    sel.select(0.2)
+    batch = cm.get_ready_requests()
+    data = None
+    for k, r in enumerate(batch):
+        outstanding -= 1
+        fb = r.buffers[stream]; ok = r.status == lc.Request.Status.Complete
+        seq = fb.metadata.sequence if ok else lastseq
+        if ok and n and seq != lastseq + 1: gaps += seq - lastseq - 1
+        lastseq = seq; n += 1
+        # encode only the newest frame of a batch (never fall behind: starving the ISP queue stalls it)
+        want = ok and k == len(batch) - 1 and not draining and (a.backend != "mjpeg" or clients[0]) \
+            and (a.backend != "file" or saved < a.frames)
+        mm, offs = maps[fb]
+        if want: data = mm[:]  # copy, then requeue at once
+        if not draining:
+            nr = cam.create_request(); nr.add_buffer(stream, fb); cam.queue_request(nr); outstanding += 1
+    if data is not None:
+        te = time.time()
+        im = to_image(data, offs, fmt, W, H_, stride)
+        tw, th = int(W * a.scale), int(H_ * a.scale)
+        if im.size != (tw, th): im = im.resize((tw, th), Image.BILINEAR if a.scale >= 1 else Image.NEAREST)
+        if a.stats:
+            ImageDraw.Draw(im).text((6, 6), "%.1f fps seq %d gaps %d" % (fps, seq, gaps), fill=(255, 255, 0))
+        if a.backend == "opencv":
+            cv2.imshow("rkcam", np.asarray(im)[:, :, ::-1]); cv2.waitKey(1)
+        elif a.backend == "file":
+            im.save("%s/frame%03d.jpg" % (a.out, saved), quality=a.quality); saved += 1
+            if saved >= a.frames: stop = True
+        else:
+            bio = io.BytesIO(); im.save(bio, "JPEG", quality=a.quality)
+            with cond: latest[0] = bio.getvalue(); latest[1] += 1; cond.notify_all()
+        enc_ms = 0.9 * enc_ms + 0.1 * (time.time() - te) * 1000
+    now = time.time()
+    if now - tl >= 2:
+        fps = (n - nl) / (now - tl); tl, nl = now, n
+        print("fps %.1f seq %d gaps %d clients %d enc %.0f ms" % (fps, lastseq, gaps, clients[0], enc_ms), file=sys.stderr)
+
+cam.stop()
+time.sleep(0.2)
+for r in cm.get_ready_requests(): pass
+if srv: srv.shutdown(); srv.server_close()
+del alloc
+cam.release()
+print("clean stop: %d frames, %d gaps" % (n, gaps), file=sys.stderr)
