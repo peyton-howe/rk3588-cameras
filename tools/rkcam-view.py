@@ -11,7 +11,7 @@ Frame rate is PINNED (never changes automatically): default holds the mode's max
 to N (clamped to the allowed range, logged); --fps auto restores AE-driven (min,max).
 AE then keeps exposure within the frame duration and raises gain: dim scenes get noisier.
 Stats report the CAMERA rate (SensorTimestamp deltas) separately from the served rate.
-Options: --camera 0|1  --size WxH  --scale 0.5  --fps N|auto  --quality 80
+Options: --camera 0|1  --size WxH  --scale 0.5  --fps N|auto  --quality 75 --subsampling 2 --gray
   --stream main|raw  --backend mjpeg|file|opencv  --out DIR --frames N
   --stats (fps/seq-gap overlay)  --port 8080
 Backends: mjpeg (default), file (save N JPEGs to --out), opencv (cv2.imshow,
@@ -31,7 +31,9 @@ p = argparse.ArgumentParser()
 p.add_argument("--camera", type=int, default=0)
 p.add_argument("--size"); p.add_argument("--fps", help="N: pin to N fps; auto: let AE vary; default: pin to mode max")
 p.add_argument("--scale", type=float, default=0.5)
-p.add_argument("--quality", type=int, default=80)
+p.add_argument("--quality", type=int, default=75)
+p.add_argument("--subsampling", type=int, choices=[0, 1, 2], default=2, help="JPEG chroma: 0=4:4:4 1=4:2:2 2=4:2:0 (fastest)")
+p.add_argument("--gray", action="store_true", help="Y plane only (fastest, monochrome)")
 p.add_argument("--stream", choices=["main", "raw"], default="main")
 p.add_argument("--backend", choices=["mjpeg", "file", "opencv"], default="mjpeg")
 p.add_argument("--port", type=int, default=8080)
@@ -48,14 +50,20 @@ def _sig(*_): global stop; stop = True
 signal.signal(signal.SIGINT, _sig); signal.signal(signal.SIGTERM, _sig)
 
 # ---- pixel conversion: all PIL (C) channel ops, explicit stride ----
-def to_image(mm, plane_off, fmt, w, h, stride):
+def to_image(mm, plane_off, fmt, w, h, stride, k=1):
     def view(off, size): return memoryview(mm)[off:off + size]
     if fmt == "NV12":
+        # reduce BEFORE colour work; JPEG is saved straight from YCbCr (no RGB conversion)
         y = Image.frombuffer("L", (w, h), view(plane_off[0], stride * h), "raw", "L", stride, 1)
+        if k > 1: y = y.reduce(k)
+        if a.gray: return y
         uv = Image.frombuffer("LA", (w // 2, h // 2), view(plane_off[1], stride * h // 2), "raw", "LA", stride, 1)
+        def fit(c):  # chroma plane to the (reduced) luma size
+            if c.size == y.size: return c
+            r = c.size[0] // y.size[0]
+            return c.reduce(r) if r > 1 and c.size[0] == r * y.size[0] and c.size[1] == r * y.size[1] else c.resize(y.size, Image.NEAREST)
         cb, cr = uv.split()
-        y = y.reduce(2)  # chroma resolution; plenty for a preview
-        return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
+        return Image.merge("YCbCr", (y, fit(cb), fit(cr)))
     if fmt in ("UYVY", "YUYV"):
         q = Image.frombuffer("RGBA", (w // 2, h), view(plane_off[0], stride * h), "raw", "RGBA", stride, 1)
         c = q.split()  # 4 bytes = 2 pixels
@@ -76,6 +84,8 @@ def to_image(mm, plane_off, fmt, w, h, stride):
         from PIL import ImageOps  # crude per-channel stretch stands in for AWB/gamma
         return Image.merge("RGB", [ImageOps.autocontrast(c, 1) for c in (m[0], Image.blend(*m[1], 0.5), m[2])])
     raise SystemExit("unsupported pixel format " + fmt)
+
+K = max(1, int(round(1 / a.scale))) if a.scale < 1 else 1  # integer box-reduce factor before conversion
 
 # ---- output sinks ----
 af_req = [False]
@@ -198,24 +208,62 @@ def _font(sz):
         _fonts[sz] = f
     return _fonts[sz]
 
+_bar = {}  # cached stats bar + composite canvas (bar rebuilt only on text change, max 2x/s)
 def draw_overlay(im, lines):
-    """Stats bar BELOW the image (nothing covers the picture); returns a new, taller image."""
-    sz = max(16, im.size[0] // 48); f = _font(sz); w, h = im.size
-    lh = sz + 6; bar = lh * len(lines) + 12
-    out = Image.new("RGB", (w, h + bar), (16, 16, 20)); out.paste(im, (0, 0))
-    if f is not None:
-        d = ImageDraw.Draw(out)
-        for i, s in enumerate(lines): d.text((12, h + 6 + i * lh), s, font=f, fill=(255, 255, 60))
-    else:  # no scalable font: draw bitmap text small, then upscale
-        k = max(2, sz // 9); tile = Image.new("RGB", (max(len(s) for s in lines) * 6 + 8, 12 * len(lines) + 6), (16, 16, 20))
-        td = ImageDraw.Draw(tile)
-        for i, s in enumerate(lines): td.text((4, 3 + i * 12), s, fill=(255, 255, 60))
-        out.paste(tile.resize((tile.width * k, tile.height * k), Image.NEAREST), (0, h + 4))
-    return out
+    """Stats bar BELOW the image (nothing covers the picture); canvas and bar are reused across frames."""
+    w, h = im.size; sz = max(16, w // 48); f = _font(sz); lh = sz + 6; bh = lh * len(lines) + 12
+    key = (im.mode, im.size, len(lines)); c = _bar
+    if c.get("key") != key: c.update(key=key, canvas=Image.new(im.mode, (w, h + bh)), t=0, lines=None)
+    now = time.time()
+    if c["lines"] != lines and now - c["t"] >= 0.5:
+        bar = Image.new("RGB", (w, bh), (16, 16, 20))
+        if f is not None:
+            d = ImageDraw.Draw(bar)
+            for i, s in enumerate(lines): d.text((12, 6 + i * lh), s, font=f, fill=(255, 255, 60))
+        else:  # no scalable font: draw bitmap text small, then upscale
+            k = max(2, sz // 9); tile = Image.new("RGB", (max(len(s) for s in lines) * 6 + 8, 12 * len(lines) + 6), (16, 16, 20))
+            td = ImageDraw.Draw(tile)
+            for i, s in enumerate(lines): td.text((4, 3 + i * 12), s, fill=(255, 255, 60))
+            bar.paste(tile.resize((tile.width * k, tile.height * k), Image.NEAREST), (0, 4))
+        c["canvas"].paste(bar.convert(im.mode), (0, h)); c.update(lines=lines, t=now)
+    c["canvas"].paste(im, (0, 0))
+    return c["canvas"]
+
+# ---- worker: convert/scale/bar/encode off the capture loop; single latest-frame slot, drops when busy ----
+slot = [None]; slot_cv = threading.Condition(); st = {"enc_ms": 0.0, "n": 0, "saved": 0}
+def worker():
+    global stop
+    while True:
+        with slot_cv:
+            slot_cv.wait_for(lambda: slot[0] is not None or stop, 0.5)
+            job, slot[0] = slot[0], None
+        if job is None:
+            if stop: return
+            continue
+        data, offs, info = job; te = time.perf_counter()
+        im = to_image(data, offs, fmt, W, H_, stride, K)
+        tw, th = int(W * a.scale), int(H_ * a.scale)
+        if im.size != (tw, th): im = im.resize((tw, th), Image.BILINEAR if a.scale >= 1 else Image.NEAREST)
+        if a.stats:
+            cr, sf, seq, gp, af = info
+            lines = ["cam %.1f fps   served %.1f fps" % (cr, sf), "seq %d   gaps %d" % (seq, gp)]
+            if af_ok: lines.append("AF %s   lens %s" % (af[0], "%.2f" % af[1] if af[1] is not None else "-"))
+            im = draw_overlay(im, lines)
+        if a.backend == "opencv":
+            cv2.imshow("rkcam", np.asarray(im.convert("RGB"))[:, :, ::-1]); cv2.waitKey(1)
+        elif a.backend == "file":
+            im.save("%s/frame%03d.jpg" % (a.out, st["saved"]), quality=a.quality, subsampling=a.subsampling); st["saved"] += 1
+            if st["saved"] >= a.frames: stop = True
+        else:
+            bio = io.BytesIO(); im.save(bio, "JPEG", quality=a.quality, subsampling=a.subsampling)
+            with cond: latest[0] = bio.getvalue(); latest[1] += 1; cond.notify_all()
+        dt = (time.perf_counter() - te) * 1000
+        st["n"] += 1; st["enc_ms"] = 0.9 * st["enc_ms"] + 0.1 * dt if st["enc_ms"] else dt
+wt = threading.Thread(target=worker, daemon=True); wt.start()
 
 sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
 ts_first = ts_last = None; cfps = 0.0; ts_l = None; nenc = nencl = 0; sfps = 0.0
-n = lastseq = gaps = saved = 0; t0 = tl = time.time(); nl = 0; fps = 0.0; enc_ms = 0.0
+n = lastseq = gaps = 0; t0 = tl = time.time(); nl = 0; fps = 0.0; enc_ms = 0.0
 deadline = t0 + a.seconds if a.seconds else None
 draining = False
 while outstanding > 0:
@@ -242,36 +290,22 @@ while outstanding > 0:
             afs[0], afs[1] = st, lp
         # encode only the newest frame of a batch (never fall behind: starving the ISP queue stalls it)
         want = ok and k == len(batch) - 1 and not draining and (a.backend != "mjpeg" or clients[0]) \
-            and (a.backend != "file" or saved < a.frames)
+            and (a.backend != "file" or st["saved"] < a.frames)
         mm, offs = maps[fb]
         if want: data = mm[:]  # copy, then requeue at once
         if not draining:
             new_req(fb); outstanding += 1
-    if data is not None:
-        te = time.time()
-        im = to_image(data, offs, fmt, W, H_, stride)
-        tw, th = int(W * a.scale), int(H_ * a.scale)
-        if im.size != (tw, th): im = im.resize((tw, th), Image.BILINEAR if a.scale >= 1 else Image.NEAREST)
-        if a.stats:
-            cr = cfps if cfps > 0 else fps  # SensorTimestamp may be absent from the metadata: fall back to the sequence rate
-            lines = ["cam %.1f fps   served %.1f fps" % (cr, sfps), "seq %d   gaps %d" % (seq, gaps)]
-            if af_ok: lines.append("AF %s   lens %s" % (afs[0], "%.2f" % afs[1] if afs[1] is not None else "-"))
-            im = draw_overlay(im, lines)
-        if a.backend == "opencv":
-            cv2.imshow("rkcam", np.asarray(im)[:, :, ::-1]); cv2.waitKey(1)
-        elif a.backend == "file":
-            im.save("%s/frame%03d.jpg" % (a.out, saved), quality=a.quality); saved += 1
-            if saved >= a.frames: stop = True
-        else:
-            bio = io.BytesIO(); im.save(bio, "JPEG", quality=a.quality)
-            with cond: latest[0] = bio.getvalue(); latest[1] += 1; cond.notify_all()
-        nenc += 1
-        enc_ms = 0.9 * enc_ms + 0.1 * (time.time() - te) * 1000
+    if data is not None:  # hand over the newest frame; an unconsumed older one is dropped (never blocks)
+        with slot_cv:
+            slot[0] = (data, offs, (cfps if cfps > 0 else fps, sfps, lastseq, gaps, tuple(afs))); slot_cv.notify()
     now = time.time()
     if now - tl >= 2:
-        fps = (n - nl) / (now - tl); sfps = (nenc - nencl) / (now - tl); tl, nl, nencl = now, n, nenc
-        print("cam %.1f fps (ts %.1f) served %.1f seq %d gaps %d clients %d enc %.0f ms" % (fps, cfps, sfps, lastseq, gaps, clients[0], enc_ms), file=sys.stderr)
+        nenc = st["n"]; fps = (n - nl) / (now - tl); sfps = (nenc - nencl) / (now - tl); tl, nl, nencl = now, n, nenc
+        print("cam %.1f fps (ts %.1f) served %.1f seq %d gaps %d clients %d enc %.0f ms" % (fps, cfps, sfps, lastseq, gaps, clients[0], st["enc_ms"]), file=sys.stderr)
 
+stop = True
+with slot_cv: slot_cv.notify_all()
+wt.join(2)
 cam.stop()
 time.sleep(0.2)
 for r in cm.get_ready_requests(): pass
