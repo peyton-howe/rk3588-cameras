@@ -165,9 +165,9 @@ else:
 first_req = [True]
 def new_req(fb):
     r = cam.create_request(); r.add_buffer(stream, fb)
-    if fdl: r.set_controls({C.FrameDurationLimits: fdl})  # re-applied every request: never drifts
+    if fdl: r.set_control(C.FrameDurationLimits, fdl)  # re-applied every request: never drifts
     if af_ok and a.af == "auto" and (first_req[0] or af_req[0]):
-        r.set_controls({C.AfTrigger: C.AfTriggerEnum.Start}); first_req[0] = af_req[0] = False
+        r.set_control(C.AfTrigger, C.AfTriggerEnum.Start); first_req[0] = af_req[0] = False
         print("AF: trigger start", file=sys.stderr)
     cam.queue_request(r)
 afs = [None, None]  # last AfState, LensPosition
