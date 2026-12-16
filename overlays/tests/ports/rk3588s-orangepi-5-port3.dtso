@@ -93,6 +93,16 @@
 			};
 		};
 	};
+
+	/*
+	 * Lens VCM for modules that have one (the Raspberry Pi IMX708
+	 * module's DW9817 at 0x0c). Disabled here; a sensor overlay
+	 * enables it and points the sensor's lens-focus at it.
+	 */
+	cam_port3_vcm: camera-port3-vcm@c {
+		reg = <0x0c>;
+		status = "disabled";
+	};
 };
 
 &pinctrl {

@@ -17,6 +17,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/media/rockchip/rkisp2-config.h>
 #include <media/media-device.h>
 #include <media/media-entity.h>
@@ -163,11 +164,13 @@ struct rkisp2_info {
  * @sink_fmt:			input format
  * @frame_sequence:		used to synchronize frame_id between video devices.
  * @dphy_errctrl_disabled:	flag to re-enable DPHY errctrl interrupt after error
+ * @ctrls:			read-only capability controls (RKISP2_CID_*)
  */
 struct rkisp2_isp {
 	struct v4l2_subdev sd;
 	struct rkisp2_device *rkisp2;
 	struct media_pad pads[RKISP2_ISP_PAD_MAX];
+	struct v4l2_ctrl_handler ctrls;
 	const struct rkisp2_mbus_info *sink_fmt;
 	__u32 frame_sequence;
 	bool dphy_errctrl_disabled;
@@ -245,7 +248,6 @@ struct rkisp2_dmarx_fmt {
 
 struct rkisp2_rawrd_cfg {
 	const char *name;
-	u32 ready_mask;
 	u32 base_reg;
 	u32 length_reg;
 	u32 enable_mask;
@@ -257,6 +259,7 @@ struct rkisp2_dmarx_chan {
 	struct rkisp2_vdev_node vnode;
 	spinlock_t buf_lock;
 	struct list_head buf_queue;
+	unsigned int queued;	/* buffers in buf_queue */
 	struct rkisp2_buffer *curr_buf;
 	const struct rkisp2_dmarx_fmt *fmts;
 	unsigned int fmt_cnt;
@@ -267,9 +270,52 @@ struct rkisp2_dmarx_chan {
 	bool streaming;
 };
 
+/* The ISP FRAME bit of struct rkisp2_dmarx ends (MI frame ends use 0-1) */
+#define RKISP2_RDBK_ISP_FRAME	BIT(31)
+
+/*
+ * struct rkisp2_dmarx - ISP memory read (readback) channels
+ *
+ * One raw frame is in flight at a time, as in vendor's rkisp_check_idle():
+ * a read starts only when the ISP FRAME and every MI frame end of the
+ * previous one have been handled.
+ *
+ * @chan:	the rawrd channels
+ * @num_chans:	number of channels
+ * @lock:	protects the fields below; taken before a chan->buf_lock
+ * @busy:	a read was started and its frame has not ended yet
+ * @vstart:	the ISP V_START of the frame in flight was handled
+ * @ends:	frame ends of the frame in flight handled so far: the MI frame
+ *		end bits (RKISP2_CIF_MI_FRAME()) and RKISP2_RDBK_ISP_FRAME
+ * @ends_mask:	the frame ends the frame in flight waits for
+ * @stalled:	the watchdog gave up: no read starts until the stream restarts
+ *		or the ISP ends a frame again
+ * @wd_retried:	the watchdog dropped a frame and started the next read, and
+ *		no frame has ended since
+ * @kick_jiffies: when the read in flight was started
+ * @hdr_x2:	two-exposure readback (module parameter rawrd_hdr_x2, latched
+ *		when the first channel starts): every read takes one buffer
+ *		from rawrd1 (long, MI_RAW0) and one from rawrd0 (short,
+ *		MI_RAW2), vendor HDR_RDBK_FRAME2, and the HDR merge may run
+ * @wq:		the watchdog's own ordered workqueue
+ * @watchdog:	the readback watchdog (rkisp2_rdbk_watchdog())
+ */
 struct rkisp2_dmarx {
 	struct rkisp2_dmarx_chan chan[RKISP2_RAWRD_MAX];
 	unsigned int num_chans;
+	spinlock_t lock; /* the readback state */
+	bool busy;
+	bool vstart;
+	u32 ends;
+	u32 ends_mask;
+	bool stalled;
+	bool wd_retried;
+	unsigned long kick_jiffies;
+	bool hdr_x2;
+	struct workqueue_struct *wq;
+	struct delayed_work watchdog;
+	/* woken when the frame in flight retires (rkisp2_rdbk_retire()) */
+	wait_queue_head_t idle;
 };
 
 /*
@@ -332,18 +378,16 @@ struct rkisp2_capture {
  * @lock:	  locks the buffer list 'stat'
  * @stat:	  queue of rkisp2_buffer
  * @vdev_fmt:	  v4l2_format of the metadata format
- * @icr:	  interrupts that the stats has handled for the current frame (for stats 3a)
  * @cur_buf:	  the current buffer to accumulate stats over multiple interrupts
- *
- * The icr field tracks which stats have been handled and whose interrupts will
- * be cleared at end-of-frame when the stats are being handled.
  *
  * The stats are handled at end-of-frame as opposed to on the stats3a
  * interrupts as there is one interrupt per stats block that has completed, and
  * as we don't yet support returning partial stats to userspace, it's not
  * really worth accumulating them separately. Thus we can simply accumulate
  * whichever stats blocks have completed by checking their respective done bits
- * (except ae_lite, whose bit is never set) at end-of-frame time.
+ * (except ae_lite, whose bit is never set) at end-of-frame time. As in vendor,
+ * the 3A done interrupts stay masked: the frame end samples ISP_ISP3A_RIS
+ * and clears what it read (rkisp2_stats_isr_eof()).
  *
  * A note on the per-block stats3a interrupts: There seem to be separate
  * interrupts in stats 3a for big modules and non-big modules. The conditions
@@ -360,10 +404,200 @@ struct rkisp2_stats {
 	struct list_head stat;
 	struct v4l2_format vdev_fmt;
 
-	u32 icr;
 	struct rkisp2_buffer *cur_buf;
 
 	unsigned int awb_window_offset;
+	/* rawaf_grid module param, latched at stream on: N reads no grid. */
+	bool rawaf_grid;
+};
+
+/* A 3D LUT table buffer (see rkisp2_params_3dlut()). */
+struct rkisp2_params_lut3d_buf {
+	void *vaddr;
+	dma_addr_t dma;
+};
+
+/* Two buffers so a new table is never written while the ISP reads one. */
+#define RKISP2_PARAMS_LUT3D_BUFS	2
+/* One 32-bit word per grid point (vendor ISP3X_3DLUT_BUF_SIZE). */
+#define RKISP2_PARAMS_LUT3D_SIZE	(9 * 9 * 9 * 4)
+
+/*
+ * A CAC or LDCH mesh: two DMA buffers per core, each as big as the uAPI cap
+ * (RKISP2_CAC_MESH_MAX / RKISP2_LDCH_MESH_MAX words), allocated with the
+ * device at registration and freed with it, so no buffer the hardware may
+ * still read is ever freed while the device exists (see
+ * rkisp2_params_mesh_alloc()).
+ *
+ * @buf:	[core][n]; vaddr NULL when allocation failed (the block is then
+ *		rejected at QBUF)
+ * @size:	bytes in each buffer
+ * @cur:	the buffer the hardware was last pointed at
+ * @seq:	rkisp2_params.apply_seq of that programming
+ * @live:	the module is on with buf[*][cur] programmed in this stream; an
+ *		unchanged mesh then leaves MI_LUT_*_RD_* alone (the LUT engine
+ *		may be pre-reading from them at the frame end)
+ * @ctrl:	CAC: the CAC_CTRL control bits written with that programming
+ */
+struct rkisp2_params_mesh {
+	struct rkisp2_dummy_buffer buf[2][2];
+	u32 size;
+	unsigned int cur;
+	u32 seq;
+	bool live;
+	u32 ctrl;
+};
+
+/*
+ * Bayer 3DNR state, changed only under rkisp2_bay3d.lock in process context.
+ * IDLE: no stream. OFF: a stream with a non-Bayer input, no 3DNR.
+ * DORMANT: a Bayer stream without buffers; the first enabled BAY3D block at
+ * QBUF allocates them (buf_prepare) and arms. ARMED: the buffers exist for
+ * this stream's sink; freed at stream stop. The interrupt path reads it with
+ * smp_load_acquire() and uses the buffers only when ARMED.
+ */
+enum rkisp2_bay3d_state {
+	RKISP2_BAY3D_IDLE,
+	RKISP2_BAY3D_OFF,
+	RKISP2_BAY3D_DORMANT,
+	RKISP2_BAY3D_ARMED,
+};
+
+/*
+ * struct rkisp2_bay3d - Bayer 3DNR DMA buffers, one set per core
+ *
+ * @iir:	previous-frame IIR buffer (read and write base)
+ * @cur:	current-frame buffer (read and write base)
+ * @ds:		downscaled buffer (read and write base)
+ * @iir_size:	bytes of each @iir and @cur buffer (MI_BAY3D_*_WR_SIZE)
+ * @ds_size:	bytes of each @ds buffer
+ * @width:	the ISP sink width of the running stream
+ * @height:	the ISP sink height of the running stream
+ * @lock:	serializes arming (buf_prepare) against stream start and stop
+ * @state:	enum rkisp2_bay3d_state
+ */
+struct rkisp2_bay3d {
+	struct rkisp2_dummy_buffer iir[2];
+	struct rkisp2_dummy_buffer cur[2];
+	struct rkisp2_dummy_buffer ds[2];
+	u32 iir_size;
+	u32 ds_size;
+	u32 width;
+	u32 height;
+	struct mutex lock; /* arming vs stream start/stop (process context) */
+	enum rkisp2_bay3d_state state;
+};
+
+/*
+ * Measurement engines whose stats block is in the stats buffer
+ * (struct rkisp2_params.meas_stats). A Phase 3 params block sets its bit
+ * when it enables the engine and clears it on disable; the stats ISR emits
+ * the block only while the bit is set, so a client that never sends these
+ * blocks gets the same stats buffer as before.
+ */
+#define RKISP2_MEAS_RAWAWB		BIT(0)
+#define RKISP2_MEAS_RAWAE1		BIT(1)
+#define RKISP2_MEAS_RAWAE2		BIT(2)
+#define RKISP2_MEAS_RAWAE3		BIT(3)
+#define RKISP2_MEAS_RAWAF		BIT(4)
+#define RKISP2_MEAS_DHAZ		BIT(5)	/* phase 4: dehaze stats */
+
+#define RKISP2_LDCH_TRACE_LEN		8
+
+/*
+ * struct rkisp2_cac_trace - CAC stall trace (debugfs regs/ldch "cac_trace").
+ * Recorded only while a CAC block has the module on in this stream
+ * (rkisp2_params_mesh.live), so a stream without CAC reads and writes no
+ * extra register. Reset at stream start. The first RKISP2_CAC_TRACE_LEN - 1
+ * events of the stream are kept (the readback stall comes on frame 1 or 2);
+ * the last slot holds the latest readback watchdog.
+ *
+ * @n:		events recorded in this stream (watchdogs included)
+ * @cfg_upd:	forced shadow updates (ISP_CFG_UPD) in this stream, all modules
+ * @ev:		@frame frame_sequence; @what RKISP2_CAC_EV_* kind in bits 7:0,
+ *		RKISP2_CAC_EV_* flags above; @a, @b, @c, @d per kind:
+ *		BLOCK: CAC_CTRL before, after, ISP_CTRL1, MI_LUT_CAC_RD_BASE;
+ *		FRAME_END: CAC_CTRL before the params, after, ISP_CTRL1, FLAGS_SHD;
+ *		WATCHDOG: CAC_CTRL, ISP_RIS, MI_RIS, MI_STATUS
+ */
+#define RKISP2_CAC_TRACE_LEN		16
+#define RKISP2_CAC_EV_BLOCK		1
+#define RKISP2_CAC_EV_FRAME_END		2
+#define RKISP2_CAC_EV_WATCHDOG		3
+#define RKISP2_CAC_EV_APPLIED		BIT(8)	/* a params buffer was applied */
+#define RKISP2_CAC_EV_FORCED		BIT(9)	/* with a forced ISP_CFG_UPD */
+#define RKISP2_CAC_EV_SAME		BIT(10)	/* BLOCK: mesh unchanged, reused */
+#define RKISP2_CAC_EV_IDLE		BIT(11)	/* FRAME_END: readback idle point */
+struct rkisp2_cac_trace {
+	u32 n;
+	u32 cfg_upd;
+	struct {
+		u32 frame;
+		u32 what;
+		u32 a, b, c, d;
+	} ev[RKISP2_CAC_TRACE_LEN];
+};
+
+/*
+ * struct rkisp2_ldch_exp - LDCH experiment state (module parameter ldch_mode,
+ * see rkisp2-params.c and README.md). Set at stream start; only used with
+ * ldch_experimental=1 on a single ISP. Shown in debugfs regs/ldch.
+ *
+ * @mode:	ldch_mode latched at stream start (0 without ldch_experimental)
+ * @flags:	RKISP2_LDCH_F_* of @mode
+ * @arm:	two-step enable: the mesh is programmed with LDCH off, the
+ *		next params application sets the enable
+ * @small:	clear the ISP_CTRL1 big mode bits (vendor's size rule)
+ * @seq:	apply_seq of the last application that changed LDCH
+ * @forced:	forced shadow updates issued while LDCH was on or changing
+ * @latched:	params applications left to the frame-boundary latch
+ * @map_err:	frame-end interrupts that saw LDCH_STS MAP_ERR (bit 29)
+ * @map_err_frame: frame sequence of the first of them
+ * @map_clr:	MAP_ERR write-backs at frame end (ldch_mode flag CLR_ERR)
+ * @trace_n:	LDCH_STS samples taken (the last RKISP2_LDCH_TRACE_LEN kept)
+ * @trace:	frame sequence and LDCH_STS read at a frame end interrupt
+ *		while LDCH was on or armed
+ */
+struct rkisp2_ldch_exp {
+	u32 mode;
+	u32 flags;
+	bool arm;
+	bool small;
+	u32 seq;
+	u32 forced;
+	u32 latched;
+	u32 map_err;
+	u32 map_err_frame;
+	u32 map_clr;
+	u32 trace_n;
+	struct {
+		u32 frame;
+		u32 sts;
+	} trace[RKISP2_LDCH_TRACE_LEN];
+};
+
+/*
+ * struct rkisp2_lut_prime - mesh pre-read priming (module parameter
+ * lut_prime, rkisp2_params_lut_prime()), debugfs regs/ldch "lut_prime".
+ * Reset at stream start.
+ *
+ * @n:		primes issued (CAC or LDCH enabled, or a new mesh)
+ * @fetched:	of them, ISP_RIS FETCH_LUT_END (bit 30) came within the wait
+ * @extra:	of them, the application had left its update to the latch,
+ *		so the prime forced that one too
+ * @frame:	frame sequence of the last prime
+ * @us:		microseconds the last prime waited for FETCH_LUT_END
+ * @cac:	CAC_CTRL after the last prime's wait
+ * @ldch:	LDCH_STS after the last prime's wait
+ */
+struct rkisp2_lut_prime {
+	u32 n;
+	u32 fetched;
+	u32 extra;
+	u32 frame;
+	u32 us;
+	u32 cac;
+	u32 ldch;
 };
 
 /*
@@ -374,6 +608,32 @@ struct rkisp2_stats {
  * @buf_lock:			locks the buffer list 'params'
  * @params:			queue of rkisp2_buffer
  * @raw_type:			the bayer pattern on the isp video sink pad
+ * @quantization:		source pad range at stream start, overridable by CGC
+ * @lut3d:			3D LUT DMA buffers (NULL vaddr if allocation failed)
+ * @lut3d_idx:			the 3D LUT buffer the next 3DLUT block fills
+ * @meas_stats:			RKISP2_MEAS_* engines a params block enabled,
+ *				read by the stats ISR (which runs before the
+ *				next frame's params are applied); cleared at
+ *				stream start
+ * @meas_3a:			ISP_ISP3A_RIS done bits of the 3A engines a
+ *				params block enabled. The stats ISR samples
+ *				ISP_ISP3A_RIS at frame end and reads only these
+ *				engines. The bits are never unmasked in
+ *				ISP_ISP3A_IMSC (vendor does not, for Bayer
+ *				output); cleared at stream start
+ * @afaemode:			the RAWAF block has AF-AE mode on: RAWAE_BIG1 is
+ *				AF's AE window and RAWAE3 blocks are ignored
+ *				(vendor afaemode_en); cleared at stream start
+ * @apply_seq:			incremented once per rkisp2_params_configure()
+ * @rdbk_latch:			the application in progress is at the readback
+ *				idle point and leaves the shadow update to the
+ *				next frame start (rkisp2_params_isr())
+ * @rdbk_latched:		applications left to the frame-start latch
+ * @cac:			CAC mesh buffers
+ * @cac_trace:			CAC stall trace (struct rkisp2_cac_trace)
+ * @ldch:			LDCH mesh buffers
+ * @ldch_exp:			LDCH experiment mode state (ldch_mode)
+ * @bay3d:			Bayer 3DNR buffers and their state
  */
 struct rkisp2_params {
 	struct rkisp2_vdev_node vnode;
@@ -383,6 +643,58 @@ struct rkisp2_params {
 	struct list_head params;
 
 	enum rkisp2_fmt_raw_pat_type raw_type;
+
+	/*
+	 * Seeded from the source pad at stream start, then set by the CGC
+	 * block. CPROC and image effects read it.
+	 */
+	enum v4l2_quantization quantization;
+
+	struct rkisp2_params_lut3d_buf lut3d[RKISP2_PARAMS_LUT3D_BUFS];
+	unsigned int lut3d_idx;
+	u32 meas_stats;
+	u32 meas_3a;
+	bool afaemode;
+	/*
+	 * A RAWAF block with RKISP2_PARAMS_FL_AF_GRID asked for the grid of
+	 * frame @af_grid_seq (the frame its params buffer applies to). The
+	 * frame end of that frame reads it (rkisp2_stats_get_af()).
+	 */
+	bool af_grid;
+	u32 af_grid_seq;
+	/*
+	 * LDCH is enabled. LDCH_STS bit 0 itself is cleared again after every
+	 * forced shadow update (rkisp2_params_cfg_upd()), so this is the
+	 * driver's record of the enable.
+	 */
+	bool ldch_on;
+	struct rkisp2_ldch_exp ldch_exp;
+
+	/*
+	 * HDR merge: the HDRMGE_CTRL value the driver last wrote (the register
+	 * can read back hardware status bits that are never written back),
+	 * whether the merge is running (module and gain bit on), whether the
+	 * last HDRMGE block enabled it (hdrmge_want), and whether the "left
+	 * disabled" message was logged in this stream.
+	 */
+	u32 hdrmge_ctrl;
+	bool hdrmge_on;
+	bool hdrmge_want;
+	bool hdrmge_logged;
+
+	u32 apply_seq;
+	bool rdbk_latch;
+	unsigned long rdbk_latched;
+	struct rkisp2_params_mesh cac;
+	struct rkisp2_cac_trace cac_trace;
+	struct rkisp2_params_mesh ldch;
+	struct rkisp2_bay3d bay3d;
+	/*
+	 * A handler of this application enabled CAC or LDCH or programmed a
+	 * new mesh: rkisp2_params_configure() primes the mesh pre-read.
+	 */
+	bool lut_prime;
+	struct rkisp2_lut_prime prime;
 };
 
 /*
@@ -422,6 +734,20 @@ struct rkisp2_resizer {
 	const struct v4l2_format_info *source_fmt_info;
 };
 
+/*
+ * struct rkisp2_irq_guard - interrupt storm guard of one line
+ *
+ * @window_ns:	start of the current counting window (ktime_get_mono_fast_ns())
+ * @count:	handler entries in that window
+ * @tripped:	the storm was reported and every ISP interrupt masked; the
+ *		handler returns IRQ_NONE until the next stream start
+ */
+struct rkisp2_irq_guard {
+	u64 window_ns;
+	u32 count;
+	bool tripped;
+};
+
 struct rkisp2_debug {
 	struct dentry *debugfs_dir;
 	unsigned long data_loss;
@@ -435,6 +761,11 @@ struct rkisp2_debug {
 	unsigned long stop_timeout[2];
 	unsigned long frame_drop[2];
 	unsigned long complete_frames;
+	unsigned long rawrd_frameloss;
+	unsigned long rawrd_kick_isr;
+	unsigned long rawrd_kick_idle;
+	unsigned long rawrd_watchdog;
+	unsigned long rawrd_stop_timeout;
 	unsigned long stats3a_hist_ch0_count;
 	unsigned long stats3a_hist_ch1_count;
 	unsigned long stats3a_hist_ch2_count;
@@ -474,6 +805,7 @@ struct rkisp2_debug {
  * @info:	   version-specific ISP information
  * @irqs:          IRQ line numbers
  * @irqs_enabled:  the hardware is enabled and can cause interrupts
+ * @irq_guard:	   interrupt storm guard per line (rkisp2_irq_storm_guard())
  */
 struct rkisp2_device {
 	void __iomem *base_addr;
@@ -502,6 +834,7 @@ struct rkisp2_device {
 	const struct rkisp2_info *info;
 	int irqs[RKISP2_NUM_IRQS];
 	bool irqs_enabled;
+	struct rkisp2_irq_guard irq_guard[RKISP2_NUM_IRQS];
 };
 
 /*
@@ -717,12 +1050,32 @@ void rkisp2_sd_adjust_crop(struct v4l2_rect *crop,
 const struct rkisp2_mbus_info *rkisp2_mbus_info_get_by_code(u32 mbus_code);
 
 /* irq handlers */
+bool rkisp2_irq_storm_guard(struct rkisp2_device *rkisp2,
+			    enum rkisp2_irq_line line);
 irqreturn_t rkisp2_isp_isr(int irq, void *ctx);
 irqreturn_t rkisp2_capture_isr(int irq, void *ctx);
 irqreturn_t rkisp2_mipi_isr(int irq, void *ctx);
 void rkisp2_dmarx_isr(struct rkisp2_device *rkisp2, u32 status);
-void rkisp2_params_isr(struct rkisp2_params *params);
+void rkisp2_dmarx_isp_vstart(struct rkisp2_device *rkisp2);
+bool rkisp2_dmarx_isp_frame_end(struct rkisp2_device *rkisp2);
+void rkisp2_dmarx_path_started(struct rkisp2_capture *cap, bool forced);
+bool rkisp2_dmarx_input_done(struct rkisp2_device *rkisp2);
+bool rkisp2_dmarx_hdr_x2(struct rkisp2_device *rkisp2);
+void rkisp2_params_isr(struct rkisp2_params *params, bool idle);
+void rkisp2_params_cac_trace_wd(struct rkisp2_params *params);
+void rkisp2_params_ldch_wd(struct rkisp2_params *params);
+void rkisp2_params_hdrmge_rdbk_x2(struct rkisp2_params *params);
 irqreturn_t rkisp2_stats_isr_eof(struct rkisp2_stats *stats);
+
+/* TEMPORARY: hard IRQ time counters (isr_time module param). */
+enum rkisp2_isr_time_id {
+	RKISP2_ISR_TIME_ISP,
+	RKISP2_ISR_TIME_EOF,
+	RKISP2_ISR_TIME_AF,
+	RKISP2_ISR_TIME_NUM,
+};
+
+void rkisp2_isr_time_add(enum rkisp2_isr_time_id id, u64 ns);
 
 /* register/unregisters functions of the entities */
 int rkisp2_capture_devs_register(struct rkisp2_device *rkisp2);
@@ -741,6 +1094,11 @@ void rkisp2_params_pre_configure(struct rkisp2_params *params,
 				 const struct v4l2_mbus_framefmt *mp_src_frm,
 				 const struct v4l2_mbus_framefmt *sp_src_frm);
 void rkisp2_params_post_configure(struct rkisp2_params *params);
+int rkisp2_params_bay3d_start(struct rkisp2_params *params,
+			      const struct v4l2_mbus_framefmt *sink_frm,
+			      bool bayer);
+void rkisp2_params_bay3d_stop(struct rkisp2_params *params);
+unsigned int rkisp2_params_bay3d_max_mib(void);
 
 void rkisp2_resizer_configure(struct rkisp2_resizer *rsz,
 			      struct v4l2_rect *crop);

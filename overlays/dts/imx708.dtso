@@ -3,10 +3,10 @@
  * Sony IMX708, attached to whichever camera port overlay is loaded with it.
  *
  * The port overlay publishes cam_portN_sensor, cam_portN_sensor_ep,
- * cam_portN_csi_ep, and cam_portN_reg. apply-overlays.sh rewrites the
- * generic cam_port_* fixups below to that port, points cam_isp at isp0
- * or isp1 (or at isp_unite when unite is set), and can also set 4lane,
- * link-frequency, rotation, and orientation.
+ * cam_portN_csi_ep, cam_portN_reg, and cam_portN_vcm. apply-overlays.sh
+ * rewrites the generic cam_port_* fixups below to that port, points
+ * cam_isp at isp0 or isp1 (or at isp_unite when unite is set), and can
+ * also set 4lane, link-frequency, rotation, and orientation.
  *
  *   imx708,port0
  *   imx708,port1,link-frequency=447000000
@@ -18,6 +18,12 @@
  * for its faster mode timings.
  * resolve-overlay.py rewrites every data-lanes and link-frequencies
  * property in the overlay when those parameters are set.
+ *
+ * The module's focus lens is a Dongwoon DW9817 VCM at 0x0c on the sensor's
+ * bus, wired as on the Raspberry Pi (imx708.dtsi: dw9817@c, VDD-supply from
+ * the camera regulator; the overlay puts lens-focus on the sensor). The
+ * dw9817-vcm DKMS module drives it; mainline dw9807-vcm has no dw9817
+ * support (idle at the mid-point, regulator sequencing).
  */
 
 /dts-v1/;
@@ -35,6 +41,7 @@
 			vana1-supply = <&cam_port_reg>;
 			vana2-supply = <&cam_port_reg>;
 			vddl-supply = <&cam_port_reg>;
+			lens-focus = <&cam_port_vcm>;
 		};
 	};
 
@@ -53,6 +60,15 @@
 			data-lanes = <1 2>;
 			clock-noncontinuous;
 			link-frequencies = /bits/ 64 <450000000>;
+		};
+	};
+
+	fragment@5 {
+		target = <&cam_port_vcm>;
+		__overlay__ {
+			compatible = "dongwoon,dw9817-vcm";
+			status = "okay";
+			VDD-supply = <&cam_port_reg>;
 		};
 	};
 

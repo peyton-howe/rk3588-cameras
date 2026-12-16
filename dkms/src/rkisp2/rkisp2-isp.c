@@ -10,7 +10,9 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/videodev2.h>
 #include <linux/vmalloc.h>
@@ -23,6 +25,9 @@
 #define RKISP2_DEF_SRC_PAD_FMT MEDIA_BUS_FMT_YUYV8_2X8
 
 #define RKISP2_ISP_DEV_NAME	RKISP2_DRIVER_NAME "_isp"
+
+/* ISP3X_DEBAYER_OFFSET: hf_offset[31:16]=1, gain_offset[11:8]=4, offset[4:0]=1 */
+#define RKISP2_DEBAYER_OFFSET_DEFAULT	0x00010401
 
 static u16 rkisp2_isp_get_active_sink_pad(struct rkisp2_isp *isp)
 {
@@ -97,6 +102,7 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 	const struct v4l2_mbus_framefmt *mp_src_frm;
 	const struct v4l2_mbus_framefmt *sp_src_frm;
 	const struct v4l2_mbus_framefmt *sink_frm;
+	int ret;
 
 	/* All the video sink formats and crops are kept equal */
 	sink_frm = v4l2_subdev_state_get_format(sd_state,
@@ -117,11 +123,36 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 		if (mp_src_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER) {
 			isp_ctrl = RKISP2_CIF_ISP_CTRL_ISP_MODE_RAW_PICT;
 		} else {
+			/*
+			 * Write exactly what vendor rkisp_config_isp() writes
+			 * (0x111). Bits 27:24 are not software-owned: vendor
+			 * never sets them, yet a vendor stream reads them as 0xF.
+			 * Writing 1s there read back as 0x7 mid-stream, so leave
+			 * them to the hardware.
+			 */
 			rkisp2_write(rkisp2, ISP_DEBAYER_CONTROL,
 				     SW_DEBAYER_EN | SW_DEBAYER_FILTER_G_EN |
 				     SW_DEBAYER_FILTER_C_EN);
+			/*
+			 * hf_offset resets to 0x80. rkaiq programs 1, which
+			 * gives OFFSET = 0x00010401 (hf_offset 1, gain_offset 4,
+			 * offset 1). A debayer params block applied later in
+			 * rkisp2_params_pre_configure() overrides this.
+			 */
+			rkisp2_write(rkisp2, ISP3X_DEBAYER_OFFSET,
+				     RKISP2_DEBAYER_OFFSET_DEFAULT);
 
 			isp_ctrl = RKISP2_CIF_ISP_CTRL_ISP_MODE_BAYER_ITU601;
+			/*
+			 * The CSM full-range bits select the output clipping
+			 * range (Y 0-255 vs 16-235, C 0-255 vs 16-240). Follow
+			 * the negotiated source pad quantization like mainline
+			 * rkisp1, instead of vendor's unconditional full range.
+			 */
+			if (mp_src_frm->quantization ==
+			    V4L2_QUANTIZATION_FULL_RANGE)
+				isp_ctrl |= RKISP2_CIF_ISP_CTRL_ISP_CSM_Y_FULL_ENA |
+					    RKISP2_CIF_ISP_CTRL_ISP_CSM_C_FULL_ENA;
 		}
 	} else if (sink_fmt->pixel_enc == V4L2_PIXEL_ENC_YUV) {
 		acq_mult = 2;
@@ -158,6 +189,17 @@ static int rkisp2_config_isp(struct rkisp2_isp *isp,
 
 	sp_src_frm = v4l2_subdev_state_get_format(sd_state,
 					       RKISP2_ISP_PAD_SOURCE_VIDEO_SELF);
+
+	/*
+	 * Bayer 3DNR: arm now if a queued params buffer enables BAY3D, else
+	 * buf_prepare arms it at the first enabled block. The ISP has not
+	 * started: no frame interrupt can apply params yet.
+	 */
+	ret = rkisp2_params_bay3d_start(&rkisp2->params, sink_frm,
+					sink_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER);
+	if (ret)
+		return ret;
+
 	rkisp2_params_pre_configure(&rkisp2->params, sink_fmt->bayer_pat,
 				    sink_frm, mp_src_frm, sp_src_frm);
 
@@ -190,6 +232,78 @@ static int rkisp2_config_cif(struct rkisp2_isp *isp,
 	rkisp2_config_path(isp);
 
 	return 0;
+}
+
+/*
+ * Record the state of a stream that may be wedged, before anything clears
+ * it: frame counters, ISP, 3A and MI interrupt status, BAY3D, and the raw
+ * read (rawrd) and stats queues. KERN_ERR for a storm (it passes a quiet
+ * console and reaches the serial log), KERN_INFO at stream stop. Left core
+ * only in dual-ISP mode.
+ */
+static void rkisp2_isp_dump_state(struct rkisp2_device *rkisp2, bool storm,
+				  const char *why)
+{
+	static DEFINE_RATELIMIT_STATE(storm_rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const char *level = storm ? KERN_ERR : KERN_INFO;
+	size_t queued[RKISP2_RAWRD_MAX] = { }, free_stats;
+	bool streaming[RKISP2_RAWRD_MAX] = { };
+	bool curr[RKISP2_RAWRD_MAX] = { };
+	unsigned long flags;
+	unsigned int i;
+
+	if (storm && !__ratelimit(&storm_rs))
+		return;
+
+	for (i = 0; i < rkisp2->dmarx.num_chans && i < RKISP2_RAWRD_MAX; i++) {
+		struct rkisp2_dmarx_chan *chan = &rkisp2->dmarx.chan[i];
+
+		spin_lock_irqsave(&chan->buf_lock, flags);
+		queued[i] = list_count_nodes(&chan->buf_queue);
+		curr[i] = chan->curr_buf;
+		streaming[i] = chan->streaming;
+		spin_unlock_irqrestore(&chan->buf_lock, flags);
+	}
+	spin_lock_irqsave(&rkisp2->stats.lock, flags);
+	free_stats = list_count_nodes(&rkisp2->stats.stat);
+	spin_unlock_irqrestore(&rkisp2->stats.lock, flags);
+
+	dev_printk(level, rkisp2->dev,
+		   "%s: complete_frames %lu frame_sequence %u, ISP RIS 0x%08x MIS 0x%08x IMSC 0x%08x ERR 0x%08x CTRL 0x%08x CTRL1 0x%08x FLAGS_SHD 0x%08x, 3A RIS 0x%08x MIS 0x%08x IMSC 0x%08x\n",
+		   why, rkisp2->debug.complete_frames,
+		   rkisp2->isp.frame_sequence,
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_ISP_CTRL1),
+		   rkisp2_read(rkisp2, RKISP2_CIF_ISP_FLAGS_SHD),
+		   rkisp2_read(rkisp2, ISP_ISP3A_RIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_MIS),
+		   rkisp2_read(rkisp2, ISP_ISP3A_IMSC));
+	dev_printk(level, rkisp2->dev,
+		   "%s: MI RIS 0x%08x MIS 0x%08x IMSC 0x%08x STATUS 0x%08x WR_CTRL2 0x%08x RD_CTRL2 0x%08x, BAY3D CTRL 0x%08x MI_ST 0x%08x RO_CNT 0x%08x state %d, rawrd0-2 streaming/curr/queued %d/%d/%zu %d/%d/%zu %d/%d/%zu, free stats buffers %zu, readback busy %d V_START %d ends 0x%08x of 0x%08x frameloss %lu watchdog %lu stalled %d\n",
+		   why,
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_RIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_MIS),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_IMSC),
+		   rkisp2_read(rkisp2, RKISP2_CIF_MI_STATUS),
+		   rkisp2_read(rkisp2, ISP3X_MI_WR_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_MI_RD_CTRL2),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_CTRL),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_MI_ST),
+		   rkisp2_read(rkisp2, ISP3X_BAY3D_RO_CNT),
+		   READ_ONCE(rkisp2->params.bay3d.state),
+		   streaming[0], curr[0], queued[0],
+		   streaming[1], curr[1], queued[1],
+		   streaming[2], curr[2], queued[2], free_stats,
+		   READ_ONCE(rkisp2->dmarx.busy), READ_ONCE(rkisp2->dmarx.vstart),
+		   READ_ONCE(rkisp2->dmarx.ends),
+		   READ_ONCE(rkisp2->dmarx.ends_mask),
+		   rkisp2->debug.rawrd_frameloss, rkisp2->debug.rawrd_watchdog,
+		   READ_ONCE(rkisp2->dmarx.stalled));
 }
 
 static void rkisp2_isp_stop(struct rkisp2_isp *isp)
@@ -497,8 +611,28 @@ static void rkisp2_isp_set_src_fmt(struct rkisp2_isp *isp,
 
 	if (set_csc && src_info->pixel_enc == V4L2_PIXEL_ENC_YUV) {
 		if (sink_info->pixel_enc == V4L2_PIXEL_ENC_BAYER) {
-			if (format->colorspace != V4L2_COLORSPACE_DEFAULT)
+			/*
+			 * When a colorspace is given, start from its standard
+			 * V4L2 defaults for the other fields, then let any
+			 * explicitly set field override them. Without this a
+			 * colorspace-only request (e.g. libcamera sYCC, sent as
+			 * JPEG) keeps the limited-range Bayer-to-YUV default
+			 * above. JPEG/sYCC thus becomes full range, while
+			 * Rec709 stays limited range.
+			 */
+			if (format->colorspace != V4L2_COLORSPACE_DEFAULT) {
 				src_fmt->colorspace = format->colorspace;
+				src_fmt->xfer_func =
+					V4L2_MAP_XFER_FUNC_DEFAULT(src_fmt->colorspace);
+				src_fmt->ycbcr_enc =
+					V4L2_MAP_YCBCR_ENC_DEFAULT(src_fmt->colorspace);
+				if (format->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT)
+					src_fmt->ycbcr_enc = format->ycbcr_enc;
+				src_fmt->quantization =
+					V4L2_MAP_QUANTIZATION_DEFAULT(false,
+								      src_fmt->colorspace,
+								      src_fmt->ycbcr_enc);
+			}
 			if (format->xfer_func != V4L2_XFER_FUNC_DEFAULT)
 				src_fmt->xfer_func = format->xfer_func;
 			if (format->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT)
@@ -630,10 +764,18 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (!enable) {
+		/*
+		 * Record the stream as it ends, before the sensor stops and
+		 * the soft reset in rkisp2_isp_stop() clears the registers: a
+		 * stream that wedged without a storm is otherwise lost.
+		 */
+		rkisp2_isp_dump_state(rkisp2, false, "stream stop");
 		if (rkisp2->source)
 			v4l2_subdev_call(rkisp2->source, video, s_stream,
 					 false);
 		rkisp2_isp_stop(isp);
+		/* The ISP is stopped and quiet: its 3DNR memory can go. */
+		rkisp2_params_bay3d_stop(&rkisp2->params);
 		return 0;
 	}
 
@@ -658,25 +800,31 @@ static int rkisp2_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	isp->frame_sequence = -1;
+	/* The interrupts are masked until rkisp2_config_cif(). */
+	memset(rkisp2->irq_guard, 0, sizeof(rkisp2->irq_guard));
 
 	sd_state = v4l2_subdev_lock_and_get_active_state(sd);
 
 	ret = rkisp2_config_cif(isp, sd_state);
 	if (ret)
-		goto out_unlock;
+		goto out_free;
 
 	ret = rkisp2_isp_start(isp, sd_state, source_pad);
 	if (ret)
-		goto out_unlock;
+		goto out_stop;
 
 	if (rkisp2->source) {
 		ret = v4l2_subdev_call(rkisp2->source, video, s_stream, true);
-		if (ret) {
-			rkisp2_isp_stop(isp);
-			goto out_unlock;
-		}
+		if (ret)
+			goto out_stop;
 	}
+	goto out_unlock;
 
+out_stop:
+	rkisp2_isp_stop(isp);
+out_free:
+	/* Nothing is left of a stream that did not start: no 3DNR memory. */
+	rkisp2_params_bay3d_stop(&rkisp2->params);
 out_unlock:
 	v4l2_subdev_unlock_state(sd_state);
 	return ret;
@@ -685,6 +833,9 @@ out_unlock:
 static int rkisp2_isp_subs_evt(struct v4l2_subdev *sd, struct v4l2_fh *fh,
 			       struct v4l2_event_subscription *sub)
 {
+	if (sub->type == V4L2_EVENT_CTRL)
+		return v4l2_ctrl_subdev_subscribe_event(sd, fh, sub);
+
 	if (sub->type != V4L2_EVENT_FRAME_SYNC)
 		return -EINVAL;
 
@@ -719,6 +870,51 @@ static const struct v4l2_subdev_internal_ops rkisp2_isp_internal_ops = {
 	.init_state = rkisp2_isp_init_state,
 };
 
+/*
+ * Read-only capability controls, for userspace to read before streaming
+ * (see the uAPI header): the number of ISP cores this device drives, 2 in
+ * dual-ISP ("unite") mode, and the Bayer 3DNR memory cap. Both are fixed for
+ * the life of the device. They have no ops: nothing can set them.
+ */
+static int rkisp2_isp_ctrls_init(struct rkisp2_isp *isp)
+{
+	struct v4l2_ctrl_handler *hdl = &isp->ctrls;
+	struct v4l2_ctrl_config cores = {
+		.id = RKISP2_CID_ISP_CORES,
+		.name = "ISP Cores",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min = 1,
+		.max = 2,
+		.step = 1,
+		.def = rkisp2_num_cores(isp->rkisp2),
+		.flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+	struct v4l2_ctrl_config bay3d = {
+		.id = RKISP2_CID_BAY3D_MAX_MIB,
+		.name = "Bayer 3DNR Memory Cap (MiB)",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.min = 0,
+		.max = S32_MAX,
+		.step = 1,
+		.def = min_t(unsigned int, rkisp2_params_bay3d_max_mib(),
+			     S32_MAX),
+		.flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+	int ret;
+
+	v4l2_ctrl_handler_init(hdl, 2);
+	v4l2_ctrl_new_custom(hdl, &cores, NULL);
+	v4l2_ctrl_new_custom(hdl, &bay3d, NULL);
+	ret = hdl->error;
+	if (ret) {
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+
+	isp->sd.ctrl_handler = hdl;
+	return 0;
+}
+
 int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 {
 	struct rkisp2_isp *isp = &rkisp2->isp;
@@ -749,9 +945,13 @@ int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 	if (ret)
 		goto err_entity_cleanup;
 
+	ret = rkisp2_isp_ctrls_init(isp);
+	if (ret)
+		goto err_entity_cleanup;
+
 	ret = v4l2_subdev_init_finalize(sd);
 	if (ret)
-		goto err_subdev_cleanup;
+		goto err_ctrls_free;
 
 	ret = v4l2_device_register_subdev(&rkisp2->v4l2_dev, sd);
 	if (ret) {
@@ -763,6 +963,9 @@ int rkisp2_isp_register(struct rkisp2_device *rkisp2)
 
 err_subdev_cleanup:
 	v4l2_subdev_cleanup(sd);
+err_ctrls_free:
+	sd->ctrl_handler = NULL;
+	v4l2_ctrl_handler_free(&isp->ctrls);
 err_entity_cleanup:
 	media_entity_cleanup(&sd->entity);
 	isp->sd.v4l2_dev = NULL;
@@ -778,6 +981,8 @@ void rkisp2_isp_unregister(struct rkisp2_device *rkisp2)
 
 	v4l2_device_unregister_subdev(&isp->sd);
 	v4l2_subdev_cleanup(&isp->sd);
+	isp->sd.ctrl_handler = NULL;
+	v4l2_ctrl_handler_free(&isp->ctrls);
 	media_entity_cleanup(&isp->sd.entity);
 }
 
@@ -795,15 +1000,115 @@ static void rkisp2_isp_queue_event_sof(struct rkisp2_isp *isp)
 	v4l2_event_queue(isp->sd.devnode, &event);
 }
 
-irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
+/*
+ * Interrupt storm guard. A healthy stream enters each handler a few times
+ * per frame (isp_irq: V_START and FRAME; mi_irq: one or two frame ends), at
+ * most ~1,500 times a second at the 300 fps ceiling: 15 per 10 ms. The
+ * board saw two storms: ~106k/s (1,060 per 10 ms) while the 3A done bits
+ * held isp_irq, which a stream survived, and ~1M/s (~10,000 per 10 ms, the
+ * rate a ~1 us handler allows on one CPU) after a 3DNR stall, which needed
+ * a power cycle. 5,000 entries in 10 ms (500k/s) is 300 times the busiest
+ * healthy stream and 4.7 times the 3A hold, and trips within about 5 ms of
+ * a storm like the second one; ~10,000 would sit right at its rate and
+ * could miss it.
+ */
+#define RKISP2_IRQ_STORM_WINDOW_NS	(10 * NSEC_PER_MSEC)
+#define RKISP2_IRQ_STORM_MAX		5000
+
+/* Count one handler entry at @now; true above the storm rate. */
+static bool rkisp2_irq_storm(struct rkisp2_irq_guard *g, u64 now)
+{
+	if (now - g->window_ns >= RKISP2_IRQ_STORM_WINDOW_NS) {
+		g->window_ns = now;
+		g->count = 0;
+	}
+	return ++g->count > RKISP2_IRQ_STORM_MAX;
+}
+
+/* Mask and clear every ISP interrupt source, on both cores. */
+static void rkisp2_irq_storm_mask(struct rkisp2_device *rkisp2)
+{
+	rkisp2_write(rkisp2, RKISP2_CIF_ISP_IMSC, 0);
+	rkisp2_write(rkisp2, ISP_ISP3A_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MI_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MIPI_IMSC, 0);
+	rkisp2_write(rkisp2, RKISP2_CIF_ISP_ICR, ~0);
+	rkisp2_write(rkisp2, ISP_ISP3A_ICR, ~0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MI_ICR, ~0);
+	rkisp2_write(rkisp2, RKISP2_CIF_MIPI_ICR, ~0);
+}
+
+/*
+ * Called at every entry of an interrupt handler. Above the storm rate,
+ * report once with the stall registers, mask every ISP interrupt source
+ * so that the CPU survives, and return true: the handler then returns
+ * IRQ_NONE until the next stream start. If the line keeps firing anyway
+ * (a source this does not mask), the kernel's spurious interrupt detector
+ * sees only IRQ_NONE and disables the line ("nobody cared").
+ */
+bool rkisp2_irq_storm_guard(struct rkisp2_device *rkisp2,
+			    enum rkisp2_irq_line line)
+{
+	struct rkisp2_irq_guard *g = &rkisp2->irq_guard[line];
+
+	if (g->tripped)
+		return true;
+	if (!rkisp2_irq_storm(g, ktime_get_mono_fast_ns()))
+		return false;
+
+	g->tripped = true;
+	dev_err_ratelimited(rkisp2->dev,
+			    "interrupt storm on %s: over %u entries in 10 ms, masking all ISP interrupts until the stream stops\n",
+			    line == RKISP2_IRQ_ISP ? "isp_irq" : "mi_irq",
+			    RKISP2_IRQ_STORM_MAX);
+	rkisp2_isp_dump_state(rkisp2, true, "storm");
+	rkisp2_irq_storm_mask(rkisp2);
+	return true;
+}
+
+/*
+ * The 3A engines' done interrupts share isp_irq with the ISP's own: vendor's
+ * isp_irq_hdl() reads ISP_ISP3A_MIS beside ISP_MIS (hw.c:296-301). Like
+ * vendor for Bayer output (rkisp.c:1968-1980), this driver unmasks none of
+ * them: the stats read ISP_ISP3A_RIS at frame end instead
+ * (rkisp2_stats_isr_eof()). A 3A bit found pending here was unmasked by
+ * mistake; it would hold the level-triggered line, and re-enter this
+ * handler, until something cleared it. Clear it and mask the 3A interrupts
+ * again, on both cores. The engines' results are lost for that frame only.
+ * Returns true if there was one.
+ */
+static bool rkisp2_isp_isr_3a(struct rkisp2_device *rkisp2)
+{
+	u32 mis = readl(rkisp2->base_addr + ISP_ISP3A_MIS);
+
+	if (rkisp2->unite_base)
+		mis |= readl(rkisp2->unite_base + ISP_ISP3A_MIS);
+	if (!mis)
+		return false;
+
+	rkisp2_write(rkisp2, ISP_ISP3A_IMSC, 0);
+	rkisp2_write(rkisp2, ISP_ISP3A_ICR, mis);
+	rkisp2->debug.stats3a_irq++;
+	dev_warn_ratelimited(rkisp2->dev,
+			     "unexpected 3A interrupt 0x%08x: cleared and masked\n",
+			     mis);
+	return true;
+}
+
+static irqreturn_t rkisp2_isp_isr_body(int irq, void *ctx)
 {
 	struct device *dev = ctx;
 	struct rkisp2_device *rkisp2 = dev_get_drvdata(dev);
 	bool frame_complete = true;
 	u32 status, isp_err;
+	bool isr_3a;
 
 	if (!rkisp2->irqs_enabled)
 		return IRQ_NONE;
+	if (rkisp2_irq_storm_guard(rkisp2, RKISP2_IRQ_ISP))
+		return IRQ_NONE;
+
+	isr_3a = rkisp2_isp_isr_3a(rkisp2);
 
 	if (rkisp2->unite_base) {
 		u32 left = readl(rkisp2->base_addr + RKISP2_CIF_ISP_RIS);
@@ -819,10 +1124,29 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		}
 		status = readl(rkisp2->unite_base + RKISP2_CIF_ISP_MIS);
 		if (!status)
-			return left ? IRQ_HANDLED : IRQ_NONE;
+			return left || isr_3a ? IRQ_HANDLED : IRQ_NONE;
+	} else {
+		status = rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS);
+		if (!status)
+			return isr_3a ? IRQ_HANDLED : IRQ_NONE;
+	}
+
+	/*
+	 * Ack immediately after the MIS read, before the optional unite poll
+	 * and before params/stats, so a later edge is latched for the next
+	 * interrupt rather than cleared unseen. The poll reads the left
+	 * core's RIS; acking this status (right/unite) does not affect it.
+	 * In unite mode the left core was already acked above if its RIS
+	 * was set; the poll path may ack a late left FRAME below.
+	 */
+	writel(status, rkisp2_irq_base(rkisp2) + RKISP2_CIF_ISP_ICR);
+
+	if (rkisp2->unite_base) {
+		u32 left;
+
 		if ((status & RKISP2_CIF_ISP_FRAME) &&
 		    !(rkisp2->unite_left_isp & RKISP2_CIF_ISP_FRAME)) {
-			/* The left core has to be done too. */
+			/* The left core has to be done too. Unchanged 1 ms poll. */
 			if (readl_poll_timeout_atomic(rkisp2->base_addr +
 						      RKISP2_CIF_ISP_RIS,
 						      left,
@@ -838,21 +1162,8 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		}
 		if (status & RKISP2_CIF_ISP_FRAME)
 			rkisp2->unite_left_isp &= ~RKISP2_CIF_ISP_FRAME;
-	} else {
-		status = rkisp2_read(rkisp2, RKISP2_CIF_ISP_MIS);
-		if (!status)
-			return IRQ_NONE;
 	}
 
-	/* Vertical sync signal, starting generating new frame */
-	if (status & RKISP2_CIF_ISP_V_START) {
-		rkisp2->isp.frame_sequence++;
-		rkisp2_isp_queue_event_sof(&rkisp2->isp);
-		if (status & RKISP2_CIF_ISP_FRAME) {
-			WARN_ONCE(1, "irq delay is too long, buffers might not be in sync\n");
-			rkisp2->debug.irq_delay++;
-		}
-	}
 	if (status & RKISP2_CIF_ISP_PIC_SIZE_ERROR) {
 		/* Clear pic_size_error */
 		isp_err = rkisp2_read(rkisp2, RKISP2_CIF_ISP_ERR);
@@ -868,15 +1179,53 @@ irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
 		rkisp2->debug.data_loss++;
 	}
 
+	/*
+	 * Finish frame n before a V_START in the same status starts n + 1:
+	 * first read frame n's stats, then apply the params queued for n + 1,
+	 * in vendor's order (rkisp_isp_isr(): rkisp_stats_isr(), then "update
+	 * changed configs"). Applying params rewrites measurement engines
+	 * (RAWAF is turned off and on to be reprogrammed) and, outside
+	 * readback, forces a shadow update (ISP_CFG_UPD), so stats read after
+	 * it are not frame n's, and the engines a params block enables or
+	 * disables would be those of frame n + 1.
+	 */
 	if (status & RKISP2_CIF_ISP_FRAME) {
 		rkisp2->debug.complete_frames++;
-		rkisp2_params_isr(&rkisp2->params);
 		/* AE lite has no done bit: only complete stats after both cores. */
 		if (frame_complete)
 			rkisp2_stats_isr_eof(&rkisp2->stats);
+		/*
+		 * Readback: the params go in once the MI frame ends are in
+		 * too, with no frame in flight, before the next raw read.
+		 */
+		if (!rkisp2_dmarx_isp_frame_end(rkisp2))
+			rkisp2_params_isr(&rkisp2->params, false);
 	}
 
-	writel(status, rkisp2_irq_base(rkisp2) + RKISP2_CIF_ISP_ICR);
+	/* Vertical sync signal, starting generating new frame */
+	if (status & RKISP2_CIF_ISP_V_START) {
+		rkisp2->isp.frame_sequence++;
+		rkisp2_dmarx_isp_vstart(rkisp2);
+		rkisp2_isp_queue_event_sof(&rkisp2->isp);
+		/* Count only: a WARN stack dump here ran ~37 ms with IRQs off. */
+		if (status & RKISP2_CIF_ISP_FRAME) {
+			rkisp2->debug.irq_delay++;
+			dev_dbg_ratelimited(rkisp2->dev,
+					    "frame end and start in one irq (0x%08x)\n",
+					    status);
+		}
+	}
 
 	return IRQ_HANDLED;
+}
+
+/* TEMPORARY: time the handled ISP interrupts (isr_time module param). */
+irqreturn_t rkisp2_isp_isr(int irq, void *ctx)
+{
+	u64 t0 = ktime_get_ns();
+	irqreturn_t ret = rkisp2_isp_isr_body(irq, ctx);
+
+	if (ret == IRQ_HANDLED)
+		rkisp2_isr_time_add(RKISP2_ISR_TIME_ISP, ktime_get_ns() - t0);
+	return ret;
 }

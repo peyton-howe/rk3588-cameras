@@ -146,6 +146,15 @@ struct rkcif_stream {
 	const struct rkcif_output_fmt *out_fmts;
 	unsigned int out_fmts_num;
 
+	/*
+	 * Embedded data tap (MIPI ID1 only, else NULL): one extra format, after
+	 * out_fmts, that captures the sensor's DT 0x12 lines without a route
+	 * on the interface. See rkcif_stream_is_tap().
+	 */
+	const struct rkcif_output_fmt *meta_fmt;
+	/* Frames the tap wrote to the dummy buffer (no buffer queued) */
+	unsigned int dummy_frames;
+
 	/* in ping-pong mode, two buffers can be provided to the HW */
 	struct rkcif_buffer *buffers[2];
 	int frame_idx;
@@ -198,6 +207,13 @@ struct rkcif_interface {
 
 	struct media_pad pads[RKCIF_IF_PAD_MAX];
 	struct v4l2_fwnode_endpoint vep;
+
+	/*
+	 * Serialises the read-modify-write of the MIPI INTEN and INTSTAT
+	 * registers, which the IDs of an interface share: one ID can start
+	 * from process context while another stops in the interrupt handler.
+	 */
+	spinlock_t int_lock;
 	struct v4l2_subdev sd;
 
 	union {

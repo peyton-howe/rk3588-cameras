@@ -24,6 +24,7 @@ def sensor_tree():
             b"/fragment@0/__overlay__:vdig-supply:0\0"
             b"/fragment@0/__overlay__:vana1-supply:4\0",
         ),
+        ("cam_port_vcm", b"/fragment@0/__overlay__:lens-focus:0\0"),
         ("cam_isp", b"/fragment@3:target:0\0"),
         ("cam_isp_mmu", b"/fragment@4:target:0\0"),
         ("cru", b"/fragment@0/__overlay__:clocks:0\0"),
@@ -174,9 +175,33 @@ class ResolveTests(unittest.TestCase):
         self.assertIsNotNone(fixups.get("isp1_mmu"))
         self.assertIsNone(fixups.get("isp0"))
         self.assertIsNotNone(fixups.get("cru"))
+        self.assertIsNotNone(fixups.get("cam_port1_vcm"))
+        self.assertIsNone(fixups.get("cam_port_vcm"))
         lanes = root.find("/fragment@1/__overlay__").get("data-lanes")
         self.assertEqual(lanes, struct.pack(">2I", 1, 2))
 
+
+    def test_vcm_fragment_is_not_the_sensor(self):
+        tree = sensor_tree()
+        fixups = tree.child("__fixups__")
+        fixups.props.append(("cam_port_vcm", b"/fragment@5:target:0\0"))
+        frag5 = resolve.Node("fragment@5")
+        ov5 = resolve.Node("__overlay__")
+        ov5.props = [("compatible", b"dongwoon,dw9817-vcm\0"),
+                     ("status", b"okay\0")]
+        frag5.children = [ov5]
+        tree.children.insert(3, frag5)
+        blob = resolve.emit_fdt(tree, [(0, 0)])
+        out = resolve.retarget_overlay(blob, port=1, isp=0, rotation=180,
+                                       addr=0x1B)
+        root, _, _ = resolve.parse_fdt(out)
+        sensor = root.find("/fragment@0/__overlay__")
+        vcm = root.find("/fragment@5/__overlay__")
+        self.assertEqual(sensor.get("rotation"), struct.pack(">I", 180))
+        self.assertEqual(sensor.get("reg"), struct.pack(">I", 0x1B))
+        self.assertIsNone(vcm.get("rotation"))
+        self.assertIsNone(vcm.get("reg"))
+        self.assertIsNotNone(root.child("__fixups__").get("cam_port1_vcm"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,3 +8,4 @@ obj-m += rkcif/
 obj-m += imx415/
 obj-m += imx519/
 obj-m += imx477/
+obj-m += dw9817/

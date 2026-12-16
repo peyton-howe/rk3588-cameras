@@ -1,5 +1,16 @@
+rk3588-camera-dkms (0.2.0-1) UNRELEASED; urgency=medium
+
+  * rkisp2: add CAC, HDR x2 readback (rawrd_hdr_x2, default off) and RAWAWB
+    support, and a dual-ISP stop fix.
+  * Add the DW9817 VCM driver.
+  * Version bump: 0.1.0-1 is already published to the apt repository.
+
+ -- Peyton Howe <peyton@localhost>  Tue, 15 Dec 2026 23:57:22 -0800
+
 rk3588-camera-dkms (0.1.0-1) UNRELEASED; urgency=medium
 
   * Initial release.
+  * rkisp2: add ISP30 debayer, sensor degamma, CPROC, image effects, CGC,
+    and gain parameter blocks. Existing block numbers are unchanged.
 
  -- Peyton Howe <peyton@localhost>  Sun, 18 Oct 2026 12:00:00 +0000

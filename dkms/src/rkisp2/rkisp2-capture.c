@@ -756,6 +756,8 @@ irqreturn_t rkisp2_capture_isr(int irq, void *ctx)
 
 	if (!rkisp2->irqs_enabled)
 		return IRQ_NONE;
+	if (rkisp2_irq_storm_guard(rkisp2, RKISP2_IRQ_MI))
+		return IRQ_NONE;
 
 	if (rkisp2->unite_base) {
 		u32 left = readl(rkisp2->base_addr + RKISP2_CIF_MI_RIS);
@@ -966,6 +968,7 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 {
 	struct rkisp2_device *rkisp2 = cap->rkisp2;
 	struct rkisp2_capture *other = &rkisp2->capture_devs[cap->id ^ 1];
+	bool forced = !other->is_streaming;
 
 	cap->ops->set_data_path(cap);
 	cap->ops->config(cap);
@@ -985,7 +988,7 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 	 * also required because the second FE maybe corrupt especially when
 	 * run at 120fps.
 	 */
-	if (!other->is_streaming) {
+	if (forced) {
 		u32 reg;
 
 		/* Force cfg update.  */
@@ -1000,19 +1003,30 @@ static void rkisp2_cap_stream_enable(struct rkisp2_capture *cap)
 
 	spin_unlock_irq(&cap->buf.lock);
 	cap->is_streaming = true;
+	rkisp2_dmarx_path_started(cap, forced);
 }
 
 static void rkisp2_cap_stream_disable(struct rkisp2_capture *cap)
 {
+	struct rkisp2_device *rkisp2 = cap->rkisp2;
+	bool idle;
 	int ret;
 
-	/* Stream should stop in interrupt. If it doesn't, stop it by force. */
+	/*
+	 * Stream should stop in interrupt. If it doesn't, stop it by force.
+	 * A readback input that stopped (libcamera stops rawrd first) ends no
+	 * more frames: stop at once rather than after the timeout. The 1 s
+	 * wait at every stop blocked libcamera's thread, and with two cameras
+	 * the second one's raw buffers piled up and were read right as it
+	 * stopped (dual-ISP stop hang, Dec 13 2026).
+	 */
 	cap->is_stopping = true;
-	ret = wait_event_timeout(cap->done,
-				 !cap->is_streaming,
-				 msecs_to_jiffies(1000));
-	if (!ret) {
-		cap->rkisp2->debug.stop_timeout[cap->id]++;
+	idle = !rkisp2->source && rkisp2_dmarx_input_done(rkisp2);
+	ret = idle ? 0 : wait_event_timeout(cap->done, !cap->is_streaming,
+					    msecs_to_jiffies(1000));
+	if (!ret && READ_ONCE(cap->is_streaming)) {
+		if (!idle)
+			rkisp2->debug.stop_timeout[cap->id]++;
 		cap->ops->stop(cap);
 		cap->rkisp2->unite_left_mi &= ~RKISP2_CIF_MI_FRAME(cap);
 		cap->rkisp2->unite_right_mi &= ~RKISP2_CIF_MI_FRAME(cap);
