@@ -199,18 +199,19 @@ def _font(sz):
     return _fonts[sz]
 
 def draw_overlay(im, lines):
-    """Large, readable stats: bright text on a dark translucent box (bitmap fallback is drawn small then upscaled)."""
-    sz = max(18, im.size[0] // 38); f = _font(sz)
+    """Stats bar BELOW the image (nothing covers the picture); returns a new, taller image."""
+    sz = max(16, im.size[0] // 48); f = _font(sz); w, h = im.size
+    lh = sz + 6; bar = lh * len(lines) + 12
+    out = Image.new("RGB", (w, h + bar), (16, 16, 20)); out.paste(im, (0, 0))
     if f is not None:
-        d = ImageDraw.Draw(im, "RGBA"); lh = sz + 6
-        wmax = max(d.textlength(s, font=f) for s in lines)
-        d.rectangle((0, 0, wmax + 24, lh * len(lines) + 14), fill=(0, 0, 0, 185))
-        for i, s in enumerate(lines): d.text((12, 8 + i * lh), s, font=f, fill=(255, 255, 60))
-    else:
-        k = max(2, sz // 9); tile = Image.new("RGBA", (max(len(s) for s in lines) * 6 + 8, 12 * len(lines) + 6), (0, 0, 0, 185))
+        d = ImageDraw.Draw(out)
+        for i, s in enumerate(lines): d.text((12, h + 6 + i * lh), s, font=f, fill=(255, 255, 60))
+    else:  # no scalable font: draw bitmap text small, then upscale
+        k = max(2, sz // 9); tile = Image.new("RGB", (max(len(s) for s in lines) * 6 + 8, 12 * len(lines) + 6), (16, 16, 20))
         td = ImageDraw.Draw(tile)
-        for i, s in enumerate(lines): td.text((4, 3 + i * 12), s, fill=(255, 255, 60, 255))
-        tile = tile.resize((tile.width * k, tile.height * k), Image.NEAREST); im.paste(tile, (0, 0), tile)
+        for i, s in enumerate(lines): td.text((4, 3 + i * 12), s, fill=(255, 255, 60))
+        out.paste(tile.resize((tile.width * k, tile.height * k), Image.NEAREST), (0, h + 4))
+    return out
 
 sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
 ts_first = ts_last = None; cfps = 0.0; ts_l = None; nenc = nencl = 0; sfps = 0.0
@@ -255,7 +256,7 @@ while outstanding > 0:
             cr = cfps if cfps > 0 else fps  # SensorTimestamp may be absent from the metadata: fall back to the sequence rate
             lines = ["cam %.1f fps   served %.1f fps" % (cr, sfps), "seq %d   gaps %d" % (seq, gaps)]
             if af_ok: lines.append("AF %s   lens %s" % (afs[0], "%.2f" % afs[1] if afs[1] is not None else "-"))
-            draw_overlay(im, lines)
+            im = draw_overlay(im, lines)
         if a.backend == "opencv":
             cv2.imshow("rkcam", np.asarray(im)[:, :, ::-1]); cv2.waitKey(1)
         elif a.backend == "file":
