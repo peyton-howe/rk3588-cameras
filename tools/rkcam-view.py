@@ -230,13 +230,13 @@ def draw_overlay(im, lines):
     return c["canvas"]
 
 # ---- worker: convert/scale/bar/encode off the capture loop; single latest-frame slot, drops when busy ----
-slot = [None]; slot_cv = threading.Condition(); st = {"enc_ms": 0.0, "n": 0, "saved": 0}
+slot = [None]; busy = [False]; slot_cv = threading.Condition(); st = {"enc_ms": 0.0, "n": 0, "saved": 0}
 def worker():
     global stop
     while True:
         with slot_cv:
             slot_cv.wait_for(lambda: slot[0] is not None or stop, 0.5)
-            job, slot[0] = slot[0], None
+            job, slot[0] = slot[0], None; busy[0] = job is not None  # busy: capture loop skips the (GIL-holding) buffer copy
         if job is None:
             if stop: return
             continue
@@ -259,6 +259,7 @@ def worker():
             with cond: latest[0] = bio.getvalue(); latest[1] += 1; cond.notify_all()
         dt = (time.perf_counter() - te) * 1000
         st["n"] += 1; st["enc_ms"] = 0.9 * st["enc_ms"] + 0.1 * dt if st["enc_ms"] else dt
+        busy[0] = False
 wt = threading.Thread(target=worker, daemon=True); wt.start()
 
 sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
@@ -290,7 +291,7 @@ while outstanding > 0:
             afs[0], afs[1] = afstate, lp
         # encode only the newest frame of a batch (never fall behind: starving the ISP queue stalls it)
         want = ok and k == len(batch) - 1 and not draining and (a.backend != "mjpeg" or clients[0]) \
-            and (a.backend != "file" or st["saved"] < a.frames)
+            and (a.backend != "file" or st["saved"] < a.frames) and not busy[0] and slot[0] is None
         mm, offs = maps[fb]
         if want: data = mm[:]  # copy, then requeue at once
         if not draining:
