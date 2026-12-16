@@ -60,7 +60,7 @@ re-passed on it (p18m, V1-V9). The notes behind this are in round2:
 `stage8-impl-notes.md`, `8k-impl-notes.md`, `rawaf-grid-param-notes.md`,
 `rawaf-grid-on-request-notes.md`, `dw9817-async-notes.md`.
 
-Validators (`validate8.sh`, `af8.py`, in `tools/isp30-fixtures/phase6/validate/`),
+Validators (`validate8.sh`, `af8.py`, kept outside this repository),
 commits `8799846`, `f4f78e3`, `c5380f5`, `fe9bd07`, `cec8e28`, `93de48a`,
 `294f71d`, `9551c6c`, `7bed5b7`: R1/R2 rounds; V3 t-gap and thr0 grid gates;
 V4 forward settle scan; V5 FocusFoM sweep and scene guard; V6/V7 run on the
@@ -96,7 +96,7 @@ p17c (validate7-20261128-185230): V4 dhz fixed by the tile-mean gate, but V4 drc
 and V5 failed. Triage found the one-step linear gain match under-compensates
 (pipeline is nonlinear), so "matched" was always about 15% bright and sat on the
 +-15% gate, and the tile-SD gate was wrong at matched brightness. The V4/V5
-validator fixes followed that triage (tooling, now in `tools/isp30-fixtures/phase6/validate/`).
+validator fixes followed that triage (tooling, now kept outside this repository).
 
 p17d (validate7-20261128-190433, libcamera 75d8fb25): PASS, V1-V8, 0 lockups.
 Stage 7 ACCEPTED. FORK_SHA bumped to 75d8fb25.
@@ -108,7 +108,7 @@ code swept into `cf2ce7b` get verdict KEEP.
 
 The phase 6 board validators (`validate23.sh`, `validate3b.sh`, `validate4`-`validate7.sh`,
 `motion-pass.sh`) and their analysers (`tone7.py`, `ae6.py`, `noise*.py`,
-`noise_metric.py`) are in `tools/isp30-fixtures/phase6/validate/`. `validate7.sh`
+`noise_metric.py`) are kept outside this repository. `validate7.sh`
 reads variant YAMLs from `VAR_DIR` (default `../stage7-variants`, not in this repo;
 set `VAR_DIR` to the variants directory).
 
