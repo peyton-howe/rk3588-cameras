@@ -137,7 +137,10 @@ C = lc.controls
 fdl = None
 if C.FrameDurationLimits in cam.controls:
     ci = cam.controls[C.FrameDurationLimits]
-    mn = [int(v) for v in ci.min]; mx = [int(v) for v in ci.max]
+    def _ints(x):  # ControlInfo min/max may be a scalar or a sequence depending on the bindings
+        try: return [int(v) for v in x]
+        except TypeError: return [int(x)]
+    mn = _ints(ci.min); mx = _ints(ci.max)
     lo, hi = mn[0], mx[-1]  # shortest allowed duration, longest allowed duration (us)
     if a.fps == "auto": fdl = (lo, hi)
     elif a.fps:
