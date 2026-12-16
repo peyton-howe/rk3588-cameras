@@ -285,9 +285,9 @@ while outstanding > 0:
                 if ts_last is not None and tsn > ts_last: cfps = 0.9 * cfps + 0.1 * 1e9 / (tsn - ts_last) if cfps else 1e9 / (tsn - ts_last)
                 ts_last = tsn
         if ok and af_ok:
-            md = r.metadata; st = md.get(C.AfState); lp = md.get(C.LensPosition)
-            if st is not None and (st != afs[0] or n % 30 == 0): print("AF state %s lens %s" % (st, lp), file=sys.stderr)
-            afs[0], afs[1] = st, lp
+            md = r.metadata; afstate = md.get(C.AfState); lp = md.get(C.LensPosition)
+            if afstate is not None and (afstate != afs[0] or n % 30 == 0): print("AF state %s lens %s" % (afstate, lp), file=sys.stderr)
+            afs[0], afs[1] = afstate, lp
         # encode only the newest frame of a batch (never fall behind: starving the ISP queue stalls it)
         want = ok and k == len(batch) - 1 and not draining and (a.backend != "mjpeg" or clients[0]) \
             and (a.backend != "file" or st["saved"] < a.frames)
