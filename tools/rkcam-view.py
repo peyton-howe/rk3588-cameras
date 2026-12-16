@@ -4,7 +4,14 @@
 Run on the board (no other cam process may be running):
   python3 rkcam-view.py --camera 0 --size 1920x1080 --port 8080 --stats
 then open http://<board-ip>:8080/ in a browser (stream at /stream.mjpg).
-Options: --camera 0|1  --size WxH  --scale 0.5  --fps N  --quality 80
+Autofocus: --af manual|auto|continuous (default continuous; skipped if no AfMode),
+  --lens DIOPTRES (manual), GET /af re-triggers a scan in auto mode.
+Frame rate is PINNED (never changes automatically): default holds the mode's max fps
+(FrameDurationLimits=(minDur,minDur), includes the 640 MPix/s per-ISP cap); --fps N pins
+to N (clamped to the allowed range, logged); --fps auto restores AE-driven (min,max).
+AE then keeps exposure within the frame duration and raises gain: dim scenes get noisier.
+Stats report the CAMERA rate (SensorTimestamp deltas) separately from the served rate.
+Options: --camera 0|1  --size WxH  --scale 0.5  --fps N|auto  --quality 80
   --stream main|raw  --backend mjpeg|file|opencv  --out DIR --frames N
   --stats (fps/seq-gap overlay)  --port 8080
 Backends: mjpeg (default), file (save N JPEGs to --out), opencv (cv2.imshow,
@@ -22,7 +29,7 @@ from PIL import Image, ImageDraw
 
 p = argparse.ArgumentParser()
 p.add_argument("--camera", type=int, default=0)
-p.add_argument("--size"); p.add_argument("--fps", type=float)
+p.add_argument("--size"); p.add_argument("--fps", help="N: pin to N fps; auto: let AE vary; default: pin to mode max")
 p.add_argument("--scale", type=float, default=0.5)
 p.add_argument("--quality", type=int, default=80)
 p.add_argument("--stream", choices=["main", "raw"], default="main")
@@ -30,6 +37,9 @@ p.add_argument("--backend", choices=["mjpeg", "file", "opencv"], default="mjpeg"
 p.add_argument("--port", type=int, default=8080)
 p.add_argument("--out", default="frames"); p.add_argument("--frames", type=int, default=3)
 p.add_argument("--stats", action="store_true")
+p.add_argument("--af", choices=["manual", "auto", "continuous"], default="continuous",
+               help="autofocus mode (needs AfMode control); auto: trigger at start and on GET /af")
+p.add_argument("--lens", type=float, help="LensPosition in dioptres (used with --af manual)")
 p.add_argument("--seconds", type=float, default=0, help="auto-exit (0=run forever)")
 a = p.parse_args()
 
@@ -68,6 +78,7 @@ def to_image(mm, plane_off, fmt, w, h, stride):
     raise SystemExit("unsupported pixel format " + fmt)
 
 # ---- output sinks ----
+af_req = [False]
 cond = threading.Condition(); latest = [None, 0]; clients = [0]
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
@@ -77,6 +88,10 @@ class H(BaseHTTPRequestHandler):
             b = b'<html><body style="margin:0;background:#000"><img src="/stream.mjpg" style="max-width:100vw"></body></html>'
             self.send_response(200); self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+        if self.path == "/af":
+            af_req[0] = True
+            b = b"AF trigger queued\n"
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame"); self.end_headers()
         clients[0] += 1; seen = 0
@@ -118,7 +133,41 @@ for b in bufs:
     maps[b] = (mmap.mmap(pl[0].fd, size, mmap.MAP_SHARED, mmap.PROT_READ), [x.offset for x in pl])
     if len(pl) < 2: maps[b][1].append(0)
 ctrls = {}
-if a.fps: ctrls[lc.controls.FrameDurationLimits] = (int(1e6 / a.fps),) * 2
+C = lc.controls
+fdl = None
+if C.FrameDurationLimits in cam.controls:
+    ci = cam.controls[C.FrameDurationLimits]
+    mn = [int(v) for v in ci.min]; mx = [int(v) for v in ci.max]
+    lo, hi = mn[0], mx[-1]  # shortest allowed duration, longest allowed duration (us)
+    if a.fps == "auto": fdl = (lo, hi)
+    elif a.fps:
+        want = int(round(1e6 / float(a.fps))); d = min(max(want, lo), hi)
+        if d != want: print("fps %s outside allowed %.2f..%.2f: clamped to %.2f" % (a.fps, 1e6 / hi, 1e6 / lo, 1e6 / d), file=sys.stderr)
+        fdl = (d, d)
+    else: fdl = (lo, lo)
+    print("FrameDurationLimits=(%d,%d) us -> %s fps (allowed %d..%d us)" % (fdl + ("%.2f" % (1e6 / fdl[0]) if fdl[0] == fdl[1] else "%.2f..%.2f" % (1e6 / fdl[1], 1e6 / fdl[0]), lo, hi)), file=sys.stderr)
+    ctrls[C.FrameDurationLimits] = fdl
+else:
+    print("no FrameDurationLimits control; fps not pinned", file=sys.stderr)
+af_ok = hasattr(C, "AfMode") and C.AfMode in cam.controls
+afm = {"manual": C.AfModeEnum.Manual, "auto": C.AfModeEnum.Auto, "continuous": C.AfModeEnum.Continuous} if af_ok else {}
+if af_ok:
+    ctrls[C.AfMode] = afm[a.af]
+    if a.lens is not None and a.af == "manual":
+        if C.LensPosition in cam.controls: ctrls[C.LensPosition] = a.lens
+        else: print("LensPosition control missing, --lens ignored", file=sys.stderr)
+    print("AF: AfMode=%s%s" % (a.af, " LensPosition=%.2f" % a.lens if "LensPosition" in str(ctrls) or (a.lens is not None and a.af == "manual") else ""), file=sys.stderr)
+else:
+    print("AF: camera has no AfMode control, skipping", file=sys.stderr)
+first_req = [True]
+def new_req(fb):
+    r = cam.create_request(); r.add_buffer(stream, fb)
+    if fdl: r.set_controls({C.FrameDurationLimits: fdl})  # re-applied every request: never drifts
+    if af_ok and a.af == "auto" and (first_req[0] or af_req[0]):
+        r.set_controls({C.AfTrigger: C.AfTriggerEnum.Start}); first_req[0] = af_req[0] = False
+        print("AF: trigger start", file=sys.stderr)
+    cam.queue_request(r)
+afs = [None, None]  # last AfState, LensPosition
 srv = None
 if a.backend == "mjpeg":
     srv = ThreadingHTTPServer(("0.0.0.0", a.port), H); srv.daemon_threads = True
@@ -130,10 +179,11 @@ if a.backend == "opencv":
     import cv2, numpy as np
 cam.start(ctrls)
 for b in bufs:
-    r = cam.create_request(); r.add_buffer(stream, b); cam.queue_request(r)
+    new_req(b)
 outstanding = len(bufs)  # (Request.reuse() stalled the ISP queue here; fresh requests per frame)
 
 sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
+ts_first = ts_last = None; cfps = 0.0; ts_l = None; nenc = nencl = 0; sfps = 0.0
 n = lastseq = gaps = saved = 0; t0 = tl = time.time(); nl = 0; fps = 0.0; enc_ms = 0.0
 deadline = t0 + a.seconds if a.seconds else None
 draining = False
@@ -150,20 +200,30 @@ while outstanding > 0:
         seq = fb.metadata.sequence if ok else lastseq
         if ok and n and seq != lastseq + 1: gaps += seq - lastseq - 1
         lastseq = seq; n += 1
+        if ok:
+            tsn = r.metadata.get(C.SensorTimestamp)
+            if tsn is not None:
+                if ts_last is not None and tsn > ts_last: cfps = 0.9 * cfps + 0.1 * 1e9 / (tsn - ts_last) if cfps else 1e9 / (tsn - ts_last)
+                ts_last = tsn
+        if ok and af_ok:
+            md = r.metadata; st = md.get(C.AfState); lp = md.get(C.LensPosition)
+            if st is not None and (st != afs[0] or n % 30 == 0): print("AF state %s lens %s" % (st, lp), file=sys.stderr)
+            afs[0], afs[1] = st, lp
         # encode only the newest frame of a batch (never fall behind: starving the ISP queue stalls it)
         want = ok and k == len(batch) - 1 and not draining and (a.backend != "mjpeg" or clients[0]) \
             and (a.backend != "file" or saved < a.frames)
         mm, offs = maps[fb]
         if want: data = mm[:]  # copy, then requeue at once
         if not draining:
-            nr = cam.create_request(); nr.add_buffer(stream, fb); cam.queue_request(nr); outstanding += 1
+            new_req(fb); outstanding += 1
     if data is not None:
         te = time.time()
         im = to_image(data, offs, fmt, W, H_, stride)
         tw, th = int(W * a.scale), int(H_ * a.scale)
         if im.size != (tw, th): im = im.resize((tw, th), Image.BILINEAR if a.scale >= 1 else Image.NEAREST)
         if a.stats:
-            ImageDraw.Draw(im).text((6, 6), "%.1f fps seq %d gaps %d" % (fps, seq, gaps), fill=(255, 255, 0))
+            ImageDraw.Draw(im).text((6, 6), "cam %.1f fps (srv %.1f) seq %d gaps %d%s" % (cfps, sfps, seq, gaps,
+                ("  AF %s lens %s" % (afs[0], "%.2f" % afs[1] if afs[1] is not None else "-")) if af_ok else ""), fill=(255, 255, 0))
         if a.backend == "opencv":
             cv2.imshow("rkcam", np.asarray(im)[:, :, ::-1]); cv2.waitKey(1)
         elif a.backend == "file":
@@ -172,11 +232,12 @@ while outstanding > 0:
         else:
             bio = io.BytesIO(); im.save(bio, "JPEG", quality=a.quality)
             with cond: latest[0] = bio.getvalue(); latest[1] += 1; cond.notify_all()
+        nenc += 1
         enc_ms = 0.9 * enc_ms + 0.1 * (time.time() - te) * 1000
     now = time.time()
     if now - tl >= 2:
-        fps = (n - nl) / (now - tl); tl, nl = now, n
-        print("fps %.1f seq %d gaps %d clients %d enc %.0f ms" % (fps, lastseq, gaps, clients[0], enc_ms), file=sys.stderr)
+        fps = (n - nl) / (now - tl); sfps = (nenc - nencl) / (now - tl); tl, nl, nencl = now, n, nenc
+        print("cam %.1f fps (ts %.1f) served %.1f seq %d gaps %d clients %d enc %.0f ms" % (fps, cfps, sfps, lastseq, gaps, clients[0], enc_ms), file=sys.stderr)
 
 cam.stop()
 time.sleep(0.2)
