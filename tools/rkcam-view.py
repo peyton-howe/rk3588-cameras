@@ -25,7 +25,7 @@ import argparse, io, mmap, os, selectors, signal, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.append("/usr/lib/python3/dist-packages")
 import libcamera as lc
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 p = argparse.ArgumentParser()
 p.add_argument("--camera", type=int, default=0)
@@ -185,6 +185,33 @@ for b in bufs:
     new_req(b)
 outstanding = len(bufs)  # (Request.reuse() stalled the ISP queue here; fresh requests per frame)
 
+_fonts = {}
+def _font(sz):
+    """Scalable font if available (Pillow>=10.1 load_default(size) or a DejaVu TTF), else None (bitmap fallback)."""
+    if sz not in _fonts:
+        f = None
+        try: f = ImageFont.load_default(size=sz)
+        except Exception:
+            for pth in ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+                try: f = ImageFont.truetype(pth, sz); break
+                except Exception: pass
+        _fonts[sz] = f
+    return _fonts[sz]
+
+def draw_overlay(im, lines):
+    """Large, readable stats: bright text on a dark translucent box (bitmap fallback is drawn small then upscaled)."""
+    sz = max(18, im.size[0] // 38); f = _font(sz)
+    if f is not None:
+        d = ImageDraw.Draw(im, "RGBA"); lh = sz + 6
+        wmax = max(d.textlength(s, font=f) for s in lines)
+        d.rectangle((0, 0, wmax + 24, lh * len(lines) + 14), fill=(0, 0, 0, 185))
+        for i, s in enumerate(lines): d.text((12, 8 + i * lh), s, font=f, fill=(255, 255, 60))
+    else:
+        k = max(2, sz // 9); tile = Image.new("RGBA", (max(len(s) for s in lines) * 6 + 8, 12 * len(lines) + 6), (0, 0, 0, 185))
+        td = ImageDraw.Draw(tile)
+        for i, s in enumerate(lines): td.text((4, 3 + i * 12), s, fill=(255, 255, 60, 255))
+        tile = tile.resize((tile.width * k, tile.height * k), Image.NEAREST); im.paste(tile, (0, 0), tile)
+
 sel = selectors.DefaultSelector(); sel.register(cm.event_fd, selectors.EVENT_READ)
 ts_first = ts_last = None; cfps = 0.0; ts_l = None; nenc = nencl = 0; sfps = 0.0
 n = lastseq = gaps = saved = 0; t0 = tl = time.time(); nl = 0; fps = 0.0; enc_ms = 0.0
@@ -225,8 +252,10 @@ while outstanding > 0:
         tw, th = int(W * a.scale), int(H_ * a.scale)
         if im.size != (tw, th): im = im.resize((tw, th), Image.BILINEAR if a.scale >= 1 else Image.NEAREST)
         if a.stats:
-            ImageDraw.Draw(im).text((6, 6), "cam %.1f fps (srv %.1f) seq %d gaps %d%s" % (cfps, sfps, seq, gaps,
-                ("  AF %s lens %s" % (afs[0], "%.2f" % afs[1] if afs[1] is not None else "-")) if af_ok else ""), fill=(255, 255, 0))
+            cr = cfps if cfps > 0 else fps  # SensorTimestamp may be absent from the metadata: fall back to the sequence rate
+            lines = ["cam %.1f fps   served %.1f fps" % (cr, sfps), "seq %d   gaps %d" % (seq, gaps)]
+            if af_ok: lines.append("AF %s   lens %s" % (afs[0], "%.2f" % afs[1] if afs[1] is not None else "-"))
+            draw_overlay(im, lines)
         if a.backend == "opencv":
             cv2.imshow("rkcam", np.asarray(im)[:, :, ::-1]); cv2.waitKey(1)
         elif a.backend == "file":
