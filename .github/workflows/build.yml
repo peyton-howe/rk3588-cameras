@@ -91,9 +91,10 @@ jobs:
         with:
           pattern: libcamera-*
           path: artifacts/libcamera
+          merge-multiple: true
       - name: Collect the packages
         run: |
-          ./scripts/make-release.sh release artifacts/debs artifacts/libcamera/*
+          ./scripts/make-release.sh release artifacts/debs artifacts/libcamera
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
