@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * ROCK 5B+ port0 with a disabled lens VCM placeholder, as a later board
+ * package may publish it. The IMX708 overlay creates the same node, so the
+ * two must merge into one.
+ */
+
+#include "rk3588-rock-5b-plus-port0.dtso"
+
+&i2c3 {
+	cam_port0_vcm: camera-port0-vcm@c {
+		reg = <0x0c>;
+		status = "disabled";
+	};
+};

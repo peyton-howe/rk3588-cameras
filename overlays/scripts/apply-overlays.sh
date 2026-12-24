@@ -384,7 +384,9 @@ if [[ ${#sensors[@]} -gt 0 ]]; then
         # shellcheck disable=SC2206
         args=(${sensor_args[i]})
         dst="${stage}/${sensor_tags[i]}.dtbo"
-        python3 "${RESOLVER}" "${OVERLAY_DIR}/${sensors[i]}.dtbo" "${dst}" "${args[@]}"
+        # Ports are unique, so port_files has one entry per sensor, in order.
+        python3 "${RESOLVER}" "${OVERLAY_DIR}/${sensors[i]}.dtbo" "${dst}" \
+            --port-overlay "${port_files[i]}" "${args[@]}"
         resolved+=("${GEN_DIR}/${sensor_tags[i]}.dtbo")
     done
 fi

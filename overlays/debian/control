@@ -9,6 +9,7 @@ Homepage: https://github.com/peyton-howe/ubuntu-image-builder
 Package: rk3588-camera-overlays
 Architecture: all
 Depends: ${misc:Depends}, python3, u-boot-menu | u-boot-tools
+Breaks: rk3588-camera-dkms (<< 0.2.0-1)
 Description: Device-tree overlays for RK3588 cameras
  One overlay per sensor (imx708, imx219, imx519, imx415, ov5647, imx477)
  plus the ISP overlays. The per-board CSI port overlays come from the

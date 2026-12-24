@@ -24,7 +24,6 @@ def sensor_tree():
             b"/fragment@0/__overlay__:vdig-supply:0\0"
             b"/fragment@0/__overlay__:vana1-supply:4\0",
         ),
-        ("cam_port_vcm", b"/fragment@0/__overlay__:lens-focus:0\0"),
         ("cam_isp", b"/fragment@3:target:0\0"),
         ("cam_isp_mmu", b"/fragment@4:target:0\0"),
         ("cru", b"/fragment@0/__overlay__:clocks:0\0"),
@@ -58,9 +57,55 @@ def sensor_tree():
     return root
 
 
+def vcm_tree():
+    """A sensor overlay that also creates a lens VCM on the sensor's bus."""
+    root = sensor_tree()
+    fixups = root.child("__fixups__")
+    fixups.set("cam_port_reg", fixups.get("cam_port_reg")
+               + b"/fragment@5/__overlay__/camera-port-vcm@c:VDD-supply:0\0")
+    fixups.props.append(("cam_port_i2c", b"/fragment@5:target:0\0"))
+    vcm = resolve.Node("camera-port-vcm@c")
+    vcm.props = [
+        ("compatible", b"dongwoon,dw9817-vcm\0"),
+        ("reg", struct.pack(">I", 0x0C)),
+        ("VDD-supply", struct.pack(">I", 0xFFFFFFFF)),
+    ]
+    overlay = resolve.Node("__overlay__")
+    overlay.children = [vcm]
+    frag = resolve.Node("fragment@5")
+    frag.children = [overlay]
+    symbols = resolve.Node("__symbols__")
+    symbols.props = [
+        ("cam_port_vcm", b"/fragment@5/__overlay__/camera-port-vcm@c\0"),
+    ]
+    root.children[3:3] = [frag]
+    root.children.append(symbols)
+    return root
+
+
+def port_blob(port, bus):
+    """The parts of a port overlay that say which bus its sensor is on."""
+    root = resolve.Node("")
+    symbols = resolve.Node("__symbols__")
+    symbols.props = [(
+        f"cam_port{port}_sensor",
+        f"/fragment@1/__overlay__/camera-port{port}\0".encode("ascii"),
+    )]
+    fixups = resolve.Node("__fixups__")
+    fixups.props = [
+        ("vicap", b"/fragment@10:target:0\0"),
+        (bus, b"/fragment@1:target:0\0"),
+    ]
+    root.children = [symbols, fixups]
+    return resolve.emit_fdt(root, [(0, 0)])
+
+
 class ResolveTests(unittest.TestCase):
     def blob(self):
         return resolve.emit_fdt(sensor_tree(), [(0, 0)])
+
+    def vcm_blob(self):
+        return resolve.emit_fdt(vcm_tree(), [(0, 0)])
 
     def test_roundtrip_preserves_properties(self):
         root, rsv, _ = resolve.parse_fdt(self.blob())
@@ -175,33 +220,62 @@ class ResolveTests(unittest.TestCase):
         self.assertIsNotNone(fixups.get("isp1_mmu"))
         self.assertIsNone(fixups.get("isp0"))
         self.assertIsNotNone(fixups.get("cru"))
-        self.assertIsNotNone(fixups.get("cam_port1_vcm"))
-        self.assertIsNone(fixups.get("cam_port_vcm"))
         lanes = root.find("/fragment@1/__overlay__").get("data-lanes")
         self.assertEqual(lanes, struct.pack(">2I", 1, 2))
 
 
-    def test_vcm_fragment_is_not_the_sensor(self):
-        tree = sensor_tree()
-        fixups = tree.child("__fixups__")
-        fixups.props.append(("cam_port_vcm", b"/fragment@5:target:0\0"))
-        frag5 = resolve.Node("fragment@5")
-        ov5 = resolve.Node("__overlay__")
-        ov5.props = [("compatible", b"dongwoon,dw9817-vcm\0"),
-                     ("status", b"okay\0")]
-        frag5.children = [ov5]
-        tree.children.insert(3, frag5)
-        blob = resolve.emit_fdt(tree, [(0, 0)])
-        out = resolve.retarget_overlay(blob, port=1, isp=0, rotation=180,
-                                       addr=0x1B)
+    def test_vcm_node_goes_on_the_ports_bus(self):
+        out = resolve.retarget_overlay(
+            self.vcm_blob(), port=1, isp=0, rotation=180, addr=0x1B,
+            port_overlay=port_blob(1, "i2c4"),
+        )
         root, _, _ = resolve.parse_fdt(out)
+        fixups = root.child("__fixups__")
+        self.assertEqual(fixups.get("i2c4"), b"/fragment@5:target:0\0")
+        self.assertIsNone(fixups.get("cam_port_i2c"))
+        self.assertIsNone(fixups.get("cam_port1_i2c"))
+        self.assertIn(
+            b"/fragment@5/__overlay__/camera-port1-vcm@c:VDD-supply:0",
+            fixups.get("cam_port1_reg").split(b"\0"),
+        )
+        self.assertEqual(
+            root.child("__symbols__").props,
+            [("cam_port1_vcm", b"/fragment@5/__overlay__/camera-port1-vcm@c\0")],
+        )
+        # The VCM has a compatible too, but it is not the sensor.
         sensor = root.find("/fragment@0/__overlay__")
-        vcm = root.find("/fragment@5/__overlay__")
+        vcm = root.find("/fragment@5/__overlay__/camera-port1-vcm@c")
         self.assertEqual(sensor.get("rotation"), struct.pack(">I", 180))
         self.assertEqual(sensor.get("reg"), struct.pack(">I", 0x1B))
         self.assertIsNone(vcm.get("rotation"))
-        self.assertIsNone(vcm.get("reg"))
-        self.assertIsNotNone(root.child("__fixups__").get("cam_port1_vcm"))
+        self.assertEqual(vcm.get("reg"), struct.pack(">I", 0x0C))
+
+    def test_bus_fixup_merges_with_an_existing_one(self):
+        tree = vcm_tree()
+        tree.child("__fixups__").props.append(("i2c4", b"/fragment@6:target:0\0"))
+        out = resolve.retarget_overlay(
+            resolve.emit_fdt(tree, [(0, 0)]), port=1, isp=0,
+            port_overlay=port_blob(1, "i2c4"),
+        )
+        root, _, _ = resolve.parse_fdt(out)
+        self.assertEqual(
+            [value for name, value in root.child("__fixups__").props if name == "i2c4"],
+            [b"/fragment@6:target:0\0/fragment@5:target:0\0"],
+        )
+
+    def test_bus_errors(self):
+        no_bus = resolve.parse_fdt(port_blob(1, "i2c4"))[0]
+        no_bus.child("__fixups__").props = [("cru", b"/fragment@0:target:0\0")]
+        for name, port_overlay in (
+            ("missing", None),
+            ("not a dtb", b"junk"),
+            ("other port", port_blob(0, "i2c3")),
+            ("no bus fixup", resolve.emit_fdt(no_bus, [(0, 0)])),
+        ):
+            with self.subTest(name), self.assertRaises(resolve.FdtError):
+                resolve.retarget_overlay(self.vcm_blob(), port=1, isp=0,
+                                         port_overlay=port_overlay)
+
 
 if __name__ == "__main__":
     unittest.main()
