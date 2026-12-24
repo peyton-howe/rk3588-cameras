@@ -12,6 +12,10 @@ points cam_isp / cam_isp_mmu at isp0 or isp1. With --unite those labels
 become isp_unite / isp_unite_mmu so one camera owns both ISPs. It also
 applies the same knobs the Pi exposes: 4lane, link-frequency, rotation,
 orientation.
+
+A sensor overlay that adds a device next to the sensor (the IMX708's lens
+VCM) targets cam_port_i2c. Port overlays export no label for their bus, so
+--port-overlay names the port's dtbo and the bus label is read from it.
 """
 
 import argparse
@@ -231,6 +235,60 @@ def _retarget_name(name, port):
     return None
 
 
+def _retarget_node_name(name, port):
+    if name.startswith("camera-port-"):
+        return f"camera-port{port}" + name[len("camera-port"):]
+    return name
+
+
+def _retarget_path(path, port):
+    return "/".join(_retarget_node_name(part, port) for part in path.split("/"))
+
+
+def _strings(value):
+    return [item.decode("ascii") for item in value.split(b"\0") if item]
+
+
+def port_bus_label(blob, port):
+    """Label of the I2C bus that a port overlay puts its sensor on."""
+    root, _, _ = parse_fdt(blob)
+    label = f"cam_port{port}_sensor"
+    symbols = root.child("__symbols__")
+    paths = _strings((symbols.get(label) if symbols else None) or b"")
+    if len(paths) != 1:
+        raise FdtError(f"port overlay does not publish {label}")
+    parts = paths[0].strip("/").split("/")
+    if len(parts) != 3 or parts[1] != "__overlay__":
+        raise FdtError(f"port overlay: {label} is not directly on a bus ({paths[0]})")
+    target = f"/{parts[0]}:target:0"
+    fixups = root.child("__fixups__")
+    for name, value in fixups.props if fixups else []:
+        if target in _strings(value):
+            return name
+    raise FdtError(f"port overlay: cannot find the I2C bus of {label}")
+
+
+def _retarget_local_nodes(root, port):
+    """Give nodes and labels the sensor overlay creates the port's number."""
+    for node in root.walk():
+        node.name = _retarget_node_name(node.name, port)
+    fixups = root.child("__fixups__")
+    fixups.props = [
+        (name, b"".join(
+            _retarget_path(ref, port).encode("ascii") + b"\0"
+            for ref in _strings(value)
+        ))
+        for name, value in fixups.props
+    ]
+    symbols = root.child("__symbols__")
+    if symbols is not None:
+        symbols.props = [
+            (_retarget_name(name, port) or name,
+             _retarget_path(value.decode("ascii"), port).encode("ascii"))
+            for name, value in symbols.props
+        ]
+
+
 def _fragment_nodes(root):
     """Nodes that are part of an overlay fragment, not fixup metadata."""
     for node in root.children:
@@ -241,7 +299,7 @@ def _fragment_nodes(root):
 
 def retarget_overlay(blob, port, isp=None, four_lane=False, link_frequency=None,
                      rotation=None, orientation=None, clock_frequency=None,
-                     unite=False, addr=None):
+                     unite=False, addr=None, port_overlay=None):
     root, rsv, version = parse_fdt(blob)
     fixups = root.child("__fixups__")
     if fixups is None:
@@ -253,6 +311,16 @@ def retarget_overlay(blob, port, isp=None, four_lane=False, link_frequency=None,
         raise FdtError(
             "sensor overlay is missing fixups: " + ", ".join(missing)
         )
+
+    bus_refs = fixups.get("cam_port_i2c")
+    if bus_refs is not None:
+        if port_overlay is None:
+            raise FdtError("sensor overlay needs the port's I2C bus; "
+                           "pass --port-overlay")
+        bus = port_bus_label(port_overlay, port)
+        fixups.props = [p for p in fixups.props if p[0] != "cam_port_i2c"]
+        fixups.set(bus, (fixups.get(bus) or b"") + bus_refs)
+    _retarget_local_nodes(root, port)
 
     renamed = []
     for name, value in list(fixups.props):
@@ -358,6 +426,8 @@ def main(argv=None):
         action="store_true",
         help="point the sensor at isp_unite (both ISPs)",
     )
+    parser.add_argument("--port-overlay", metavar="DTBO",
+                        help="the port's overlay, to find the sensor's I2C bus")
     parser.add_argument("--four-lane", action="store_true")
     parser.add_argument("--link-frequency", type=int)
     parser.add_argument("--rotation", type=int)
@@ -372,6 +442,10 @@ def main(argv=None):
     try:
         with open(args.src, "rb") as fh:
             blob = fh.read()
+        port_overlay = None
+        if args.port_overlay is not None:
+            with open(args.port_overlay, "rb") as fh:
+                port_overlay = fh.read()
         out = retarget_overlay(
             blob,
             args.port,
@@ -383,6 +457,7 @@ def main(argv=None):
             clock_frequency=args.clock_frequency,
             unite=args.unite,
             addr=args.addr,
+            port_overlay=port_overlay,
         )
     except (OSError, FdtError) as exc:
         print(f"resolve-overlay: {exc}", file=sys.stderr)

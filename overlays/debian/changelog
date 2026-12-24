@@ -1,3 +1,13 @@
+rk3588-camera-overlays (0.2.1-1) stonking; urgency=high
+
+  * imx708: create the DW9817 lens VCM node in the sensor overlay, on the
+    I2C bus read from the installed port overlay. 0.2.0-1 needed a
+    cam_portN_vcm label that no released rk3588-board-* package publishes,
+    so U-Boot could not apply the imx708 overlay on any board.
+  * Breaks rk3588-camera-dkms before 0.2.0-1, which has no dw9817 driver.
+
+ -- Peyton Howe <peyton@localhost>  Thu, 24 Dec 2026 15:30:00 -0800
+
 rk3588-camera-overlays (0.2.0-1) UNRELEASED; urgency=medium
 
   * Version bump: 0.1.0-1 is already published to the apt repository.

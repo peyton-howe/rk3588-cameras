@@ -16,6 +16,13 @@ compile_dtso() {
         | dtc -@ -I dts -O dtb -o "${dst}" -
 }
 
+# A port overlay with only what the resolver reads: the sensor and its bus.
+minimal_port() {
+    local port="$1" bus="$2" dst="$3"
+    printf '/dts-v1/;\n/plugin/;\n&%s { cam_port%s_sensor: camera-port%s { }; };\n' \
+        "${bus}" "${port}" "${port}" | dtc -@ -I dts -O dtb -o "${dst}" -
+}
+
 dtc -@ -I dts -O dtb -o "${WORK}/stub.dtb" stub-base.dts
 for src in "${PKG}/dts/"*.dtso "${PKG}/tests/ports/"*.dtso; do
     base="$(basename "${src}" .dtso)"
@@ -24,10 +31,12 @@ done
 
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx708.dtbo" "${WORK}/imx708-port0.dtbo" \
-    --port 0 --isp 0 --link-frequency 447000000 --rotation 180
+    --port 0 --isp 0 --link-frequency 447000000 --rotation 180 \
+    --port-overlay "${WORK}/rk3588-rock-5b-plus-port0.dtbo"
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx708.dtbo" "${WORK}/imx708-port0-4lane.dtbo" \
-    --port 0 --isp 0 --four-lane
+    --port 0 --isp 0 --four-lane \
+    --port-overlay "${WORK}/rk3588-rock-5b-plus-port0.dtbo"
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx219.dtbo" "${WORK}/imx219-port2.dtbo" --port 2 --isp 1
 python3 "${PKG}/scripts/resolve-overlay.py" \
@@ -36,11 +45,14 @@ python3 "${PKG}/scripts/resolve-overlay.py" \
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx477.dtbo" "${WORK}/imx477-port1.dtbo" --port 1 --isp 0
 python3 "${PKG}/scripts/resolve-overlay.py" \
-    "${WORK}/imx708.dtbo" "${WORK}/imx708-port1.dtbo" --port 1 --isp 0
+    "${WORK}/imx708.dtbo" "${WORK}/imx708-port1.dtbo" --port 1 --isp 0 \
+    --port-overlay "${WORK}/rk3588-rock-5b-plus-port1.dtbo"
 python3 "${PKG}/scripts/resolve-overlay.py" \
-    "${WORK}/imx708.dtbo" "${WORK}/imx708-port1-isp1.dtbo" --port 1 --isp 1
+    "${WORK}/imx708.dtbo" "${WORK}/imx708-port1-isp1.dtbo" --port 1 --isp 1 \
+    --port-overlay "${WORK}/rk3588-rock-5b-plus-port1.dtbo"
 python3 "${PKG}/scripts/resolve-overlay.py" \
-    "${WORK}/imx708.dtbo" "${WORK}/imx708-port3.dtbo" --port 3 --isp 0
+    "${WORK}/imx708.dtbo" "${WORK}/imx708-port3.dtbo" --port 3 --isp 0 \
+    --port-overlay "${WORK}/rk3588s-orangepi-5-port3.dtbo"
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx519.dtbo" "${WORK}/imx519-port0.dtbo" --port 0 --isp 0
 python3 "${PKG}/scripts/resolve-overlay.py" \
@@ -59,7 +71,22 @@ python3 "${PKG}/scripts/resolve-overlay.py" \
     --port 1 --isp 1 --addr 0x37
 python3 "${PKG}/scripts/resolve-overlay.py" \
     "${WORK}/imx708.dtbo" "${WORK}/imx708-port0-unite.dtbo" \
-    --port 0 --unite --four-lane
+    --port 0 --unite --four-lane \
+    --port-overlay "${WORK}/rk3588-rock-5b-plus-port0.dtbo"
+# Orange Pi 5 port1 is on another bus than ROCK 5B+ port1.
+python3 "${PKG}/scripts/resolve-overlay.py" \
+    "${WORK}/imx708.dtbo" "${WORK}/imx708-opi-port1.dtbo" --port 1 --isp 0 \
+    --port-overlay "${WORK}/rk3588s-orangepi-5-port1.dtbo"
+# The port's bus is required, and must come from that port's overlay.
+for bad in "" "--port-overlay ${WORK}/rk3588-rock-5b-plus-port0.dtbo"; do
+    # shellcheck disable=SC2086
+    if python3 "${PKG}/scripts/resolve-overlay.py" \
+        "${WORK}/imx708.dtbo" "${WORK}/bad.dtbo" --port 1 --isp 0 ${bad}; then
+        echo "resolve-overlay.py accepted '${bad}'" >&2
+        exit 1
+    fi
+    test ! -e "${WORK}/bad.dtbo"
+done
 
 apply() {
     local out="$1"
@@ -70,6 +97,10 @@ apply() {
 apply "${WORK}/rock0.dtb" \
     "${WORK}/rk3588-isp.dtbo" \
     "${WORK}/rk3588-rock-5b-plus-port0.dtbo" \
+    "${WORK}/imx708-port0.dtbo"
+apply "${WORK}/rock0-vcm.dtb" \
+    "${WORK}/rk3588-isp.dtbo" \
+    "${WORK}/rk3588-rock-5b-plus-port0-vcm.dtbo" \
     "${WORK}/imx708-port0.dtbo"
 apply "${WORK}/rock-both.dtb" \
     "${WORK}/rk3588-isp.dtbo" \
@@ -89,7 +120,7 @@ apply "${WORK}/opi.dtb" \
     "${WORK}/rk3588-isp.dtbo" \
     "${WORK}/rk3588s-orangepi-5-port1.dtbo" \
     "${WORK}/rk3588s-orangepi-5-port2.dtbo" \
-    "${WORK}/imx708-port1.dtbo" \
+    "${WORK}/imx708-opi-port1.dtbo" \
     "${WORK}/imx219-port2.dtbo"
 apply "${WORK}/opi3.dtb" \
     "${WORK}/rk3588-isp.dtbo" \
@@ -187,13 +218,19 @@ assert u32s(prop(rock0, "/i2c@3/camera-port0", "vdig-supply")) == (reg,)
 # port0 must not create the port1 sensor node
 assert rock0.find("/i2c@4/camera-port1") is None
 # The IMX708 module's DW9817 VCM: enabled on the sensor's bus, fed by the
-# port regulator, and linked from the sensor through lens-focus.
+# port regulator, and linked from the sensor through lens-focus. The result
+# is the same when the port overlay already has a placeholder for it.
 vcm0 = "/i2c@3/camera-port0-vcm@c"
-assert prop(rock0, vcm0, "compatible") == b"dongwoon,dw9817-vcm\0"
-assert prop(rock0, vcm0, "status") == b"okay\0"
-assert prop(rock0, vcm0, "reg") == struct.pack(">I", 0x0C)
-assert u32s(prop(rock0, vcm0, "VDD-supply")) == (reg,)
-assert u32s(prop(rock0, "/i2c@3/camera-port0", "lens-focus")) == (phandle(rock0, vcm0),)
+for tree in (rock0, load("rock0-vcm.dtb")):
+    assert prop(tree, vcm0, "compatible") == b"dongwoon,dw9817-vcm\0"
+    assert prop(tree, vcm0, "status") == b"okay\0"
+    assert prop(tree, vcm0, "reg") == struct.pack(">I", 0x0C)
+    assert u32s(prop(tree, vcm0, "VDD-supply")) == (phandle(tree, "/cam-port0-regulator"),)
+    assert u32s(prop(tree, "/i2c@3/camera-port0", "lens-focus")) == (phandle(tree, vcm0),)
+    assert [n.name for n in tree.walk() if n.name.endswith("@c")] == ["camera-port0-vcm@c"]
+    assert prop(tree, "/__symbols__", "cam_port0_vcm") == vcm0.encode() + b"\0"
+    handles = [n.get("phandle") for n in tree.walk() if n.get("phandle")]
+    assert len(handles) == len(set(handles)), "duplicate phandles"
 
 both = load("rock-both.dtb")
 assert prop(both, "/i2c@3/camera-port0", "compatible") == b"sony,imx708\0"
@@ -222,12 +259,12 @@ assert prop(opi, "/i2c@7/camera-port1", "reg") == struct.pack(">I", 0x1A)
 assert prop(opi, "/i2c@7/camera-port2", "compatible") == b"sony,imx219\0"
 assert prop(opi, "/i2c@7/camera-port2", "reg") == struct.pack(">I", 0x10)
 assert u64(prop(opi, "/i2c@7/camera-port2/port/endpoint", "link-frequencies")) == 456000000
-# port1 and port2 share i2c7: each port has its own VCM placeholder, and
-# only the IMX708's is enabled. The imx219 has no lens-focus.
+# port1 and port2 share i2c7: only the IMX708 has a VCM. The imx219 has no
+# lens-focus.
 assert u32s(prop(opi, "/i2c@7/camera-port1", "lens-focus")) == (
     phandle(opi, "/i2c@7/camera-port1-vcm@c"),)
 assert prop(opi, "/i2c@7/camera-port1-vcm@c", "status") == b"okay\0"
-assert prop(opi, "/i2c@7/camera-port2-vcm@c", "status") == b"disabled\0"
+assert opi.find("/i2c@7/camera-port2-vcm@c") is None
 assert opi.find("/i2c@7/camera-port2").get("lens-focus") is None
 assert prop(opi, "/csi@fdd10000", "status") == b"okay\0"
 assert u32s(prop(opi, "/csi@fdd10000/ports/port@0/endpoint", "bus-type")) == (4,)
@@ -381,6 +418,13 @@ grep -q 'rk3588-rock-5b-plus-port1.dtbo' "${FAKE}/etc/default/u-boot"
 grep -q 'imx708-port0-4lane-link-447000000-isp0.dtbo' "${FAKE}/etc/default/u-boot"
 grep -q 'imx708-port1-isp1.dtbo' "${FAKE}/etc/default/u-boot"
 test -f "${FAKE}/var/lib/rk3588-camera/imx708-port0-4lane-link-447000000-isp0.dtbo"
+# What apply-overlays.sh generated must apply, as U-Boot will do at boot.
+apply "${WORK}/generated.dtb" \
+    "${FAKE}/usr/share/rk3588-camera/overlays/rk3588-isp.dtbo" \
+    "${FAKE}/usr/share/rk3588-camera/overlays/rk3588-rock-5b-plus-port0.dtbo" \
+    "${FAKE}/usr/share/rk3588-camera/overlays/rk3588-rock-5b-plus-port1.dtbo" \
+    "${FAKE}/var/lib/rk3588-camera/imx708-port0-4lane-link-447000000-isp0.dtbo" \
+    "${FAKE}/var/lib/rk3588-camera/imx708-port1-isp1.dtbo"
 
 # ISP before the port, port before the sensor that uses it.
 line="$(grep '^U_BOOT_FDT_OVERLAYS=' "${FAKE}/etc/default/u-boot")"
@@ -648,7 +692,8 @@ for board_case in \
     printf 'name=%s\nprefix=%s\nports=%s\n' "${bname}" "${bprefix}" "${bports}" \
         > "${broot}/usr/share/rk3588-camera/boards/${bname}.conf"
     for port in ${bports}; do
-        : > "${broot}/usr/share/rk3588-camera/overlays/${bprefix}-port${port}.dtbo"
+        minimal_port "${port}" i2c3 \
+            "${broot}/usr/share/rk3588-camera/overlays/${bprefix}-port${port}.dtbo"
     done
     : > "${broot}/etc/default/u-boot"
     # Several cameras, one per connector, each on its own ISP where there is one.
@@ -678,7 +723,7 @@ done
 mix="${WORK}/root-rock-5b-plus"
 printf 'name=rock-5b\nprefix=rk3588-rock-5b\nports=0\n' \
     > "${mix}/usr/share/rk3588-camera/boards/rock-5b.conf"
-: > "${mix}/usr/share/rk3588-camera/overlays/rk3588-rock-5b-port0.dtbo"
+minimal_port 0 i2c3 "${mix}/usr/share/rk3588-camera/overlays/rk3588-rock-5b-port0.dtbo"
 printf 'RK3588_CAMERA_OVERLAYS="imx708,port0"\n' > "${mix}/etc/rk3588-camera/overlays.conf"
 set +e
 run_board "${mix}" "${mix}/etc/rk3588-camera/overlays.conf" >"${WORK}/two-boards.out" 2>&1
